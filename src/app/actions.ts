@@ -1,0 +1,429 @@
+"use server";
+
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+import { revalidatePath } from "next/cache";
+import { and, eq } from "drizzle-orm";
+import { db } from "@/db";
+import {
+  absensiSessions,
+  attendanceLogs,
+  employees,
+  holidays,
+  leaveRequests,
+  mediaUploads,
+  settings,
+  workReports,
+  workTariffs,
+} from "@/db/schema";
+import { hashPin, randomToken, verifyPin } from "@/lib/auth";
+import { checkGps } from "@/lib/geo";
+import { getCurrentUser, isAdmin, isHrd, SESSION_COOKIE, SESSION_DAYS } from "@/lib/session";
+import { getLeaveBalance, getSettingsMap, settingNum, timeWib, todayWib } from "@/lib/data";
+
+export type ActionResult = { ok: boolean; message: string };
+
+function noDb(): ActionResult {
+  return { ok: false, message: "Database belum terhubung. Minta koordinator mengisi DATABASE_URL, lalu coba lagi." };
+}
+
+function toInt(v: FormDataEntryValue | null, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+/* ---------- Login / Logout ---------- */
+
+export async function loginAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  if (!db) return noDb();
+  const employeeId = String(formData.get("employeeId") ?? "");
+  const pin = String(formData.get("pin") ?? "");
+  if (!employeeId || !pin) return { ok: false, message: "Pilih nama dan masukkan PIN." };
+  const rows = await db.select().from(employees).where(eq(employees.id, employeeId)).limit(1);
+  const emp = rows[0];
+  if (!emp || !emp.active || !verifyPin(pin, emp.pinHash)) {
+    return { ok: false, message: "Nama atau PIN salah. Coba lagi." };
+  }
+  const token = randomToken();
+  const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000);
+  await db.insert(absensiSessions).values({ token, employeeId: emp.id, expiresAt });
+  const jar = await cookies();
+  jar.set(SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    expires: expiresAt,
+  });
+  redirect("/");
+}
+
+export async function logoutAction(): Promise<void> {
+  const jar = await cookies();
+  const token = jar.get(SESSION_COOKIE)?.value;
+  if (db && token) {
+    await db.delete(absensiSessions).where(eq(absensiSessions.token, token));
+  }
+  jar.delete(SESSION_COOKIE);
+  redirect("/login");
+}
+
+/* ---------- Absen ---------- */
+
+const CLOCK_KINDS = ["masuk", "istirahat", "pulang", "lembur"] as const;
+
+export async function clockAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user) return { ok: false, message: "Sesi habis. Silakan masuk lagi." };
+  if (!db) return noDb();
+  const kind = String(formData.get("kind") ?? "");
+  if (!(CLOCK_KINDS as readonly string[]).includes(kind)) {
+    return { ok: false, message: "Jenis absen tidak dikenal." };
+  }
+  const latRaw = formData.get("lat");
+  const lngRaw = formData.get("lng");
+  const lat = latRaw !== null && latRaw !== "" ? Number(latRaw) : null;
+  const lng = lngRaw !== null && lngRaw !== "" ? Number(lngRaw) : null;
+  const photo = String(formData.get("photo") ?? "");
+  const note = String(formData.get("note") ?? "").trim() || null;
+  const date = todayWib();
+
+  // Foto selfie WAJIB untuk absen masuk.
+  if (kind === "masuk" && !photo) {
+    return { ok: false, message: "Foto selfie wajib sebelum absen masuk. Ambil foto dulu." };
+  }
+  let photoId: string | null = null;
+  if (photo) {
+    const m = photo.match(/^data:(image\/[a-z]+);base64,(.+)$/);
+    if (!m || m[2].length > 700000) {
+      return { ok: false, message: "Foto tidak valid atau terlalu besar (maks ~500 KB). Ambil ulang." };
+    }
+    const inserted = await db
+      .insert(mediaUploads)
+      .values({ kind: "selfie", mime: m[1], dataBase64: m[2] })
+      .returning({ id: mediaUploads.id });
+    photoId = inserted[0]?.id ?? null;
+  }
+
+  // GPS diperiksa DI SERVER terhadap lokasi kantor di settings.
+  const cfg = await getSettingsMap();
+  const officeLat = cfg.office_lat ? Number(cfg.office_lat) : null;
+  const officeLng = cfg.office_lng ? Number(cfg.office_lng) : null;
+  const radius = user.radiusMeters ?? settingNum(cfg, "default_radius_m", 150);
+  const verdict = checkGps(
+    Number.isFinite(lat) ? lat : null,
+    Number.isFinite(lng) ? lng : null,
+    Number.isFinite(officeLat) ? officeLat : null,
+    Number.isFinite(officeLng) ? officeLng : null,
+    radius,
+    user.allowOutsideArea,
+  );
+  if (!verdict.ok) return { ok: false, message: verdict.reason };
+
+  // Status hari: terlambat bila absen masuk melewati jam masuk karyawan.
+  let dayStatus = "hadir";
+  if (kind === "masuk") {
+    const now = timeWib();
+    if (now > user.clockInTime) dayStatus = "terlambat";
+  } else {
+    const today = await db
+      .select()
+      .from(attendanceLogs)
+      .where(and(eq(attendanceLogs.employeeId, user.id), eq(attendanceLogs.date, date)));
+    const masuk = today.find((l) => l.kind === "masuk");
+    if (masuk) dayStatus = masuk.dayStatus;
+  }
+
+  await db.insert(attendanceLogs).values({
+    employeeId: user.id,
+    date,
+    kind,
+    clockTime: new Date(),
+    latitude: lat != null && Number.isFinite(lat) ? String(lat) : null,
+    longitude: lng != null && Number.isFinite(lng) ? String(lng) : null,
+    distanceMeters: verdict.distanceMeters,
+    gpsStatus: verdict.status,
+    photoId,
+    dayStatus,
+    note,
+  });
+  revalidatePath("/");
+  revalidatePath("/absen");
+  revalidatePath("/rekap");
+  revalidatePath("/hrd");
+  const label = { masuk: "masuk", istirahat: "istirahat", pulang: "pulang", lembur: "lembur" }[kind];
+  return {
+    ok: true,
+    message:
+      `Absen ${label} tercatat pukul ${timeWib()} WIB` +
+      (dayStatus === "terlambat" ? " — status: Terlambat." : " — status: Hadir.") +
+      (verdict.status === "diizinkan_luar_area" ? " (Di luar area — diizinkan.)" : "") +
+      (verdict.status === "tanpa_gps" ? " (Lokasi kantor belum diatur / GPS tidak terbaca.)" : ""),
+  };
+}
+
+/** Pencatatan manual oleh HRD bila ada yang lupa absen / koreksi — wajib alasan + nama pencatat. */
+export async function manualAttendanceAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh mencatat manual." };
+  if (!db) return noDb();
+  const employeeId = String(formData.get("employeeId") ?? "");
+  const date = String(formData.get("date") ?? "");
+  const kind = String(formData.get("kind") ?? "masuk");
+  const time = String(formData.get("time") ?? "");
+  const dayStatus = String(formData.get("dayStatus") ?? "hadir");
+  const reason = String(formData.get("reason") ?? "").trim();
+  if (!employeeId || !date || !time || !reason) {
+    return { ok: false, message: "Lengkapi karyawan, tanggal, jam, dan alasan pencatatan manual." };
+  }
+  const [hh, mm] = time.split(":").map(Number);
+  const clockTime = new Date(`${date}T${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:00+07:00`);
+  await db.insert(attendanceLogs).values({
+    employeeId,
+    date,
+    kind,
+    clockTime,
+    gpsStatus: "tanpa_gps",
+    dayStatus,
+    note: reason,
+    recordedBy: user.name,
+    isManual: true,
+  });
+  revalidatePath("/hrd");
+  revalidatePath("/rekap");
+  return { ok: true, message: `Catatan manual tersimpan (dicatat oleh ${user.name}).` };
+}
+
+/* ---------- Izin & Cuti ---------- */
+
+export async function leaveAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user) return { ok: false, message: "Sesi habis. Silakan masuk lagi." };
+  if (!db) return noDb();
+  const type = String(formData.get("type") ?? "");
+  const startDate = String(formData.get("startDate") ?? "");
+  const endDate = String(formData.get("endDate") ?? startDate);
+  const reason = String(formData.get("reason") ?? "").trim();
+  if (!["izin", "sakit", "cuti"].includes(type) || !startDate || !reason) {
+    return { ok: false, message: "Lengkapi jenis, tanggal, dan alasan pengajuan." };
+  }
+  const days =
+    Math.max(
+      1,
+      Math.round(
+        (new Date(endDate).getTime() - new Date(startDate).getTime()) / (1000 * 60 * 60 * 24),
+      ) + 1,
+    );
+  if (type === "cuti") {
+    const bal = await getLeaveBalance(user.id, new Date(startDate).getFullYear());
+    if (days > bal.remaining) {
+      return { ok: false, message: `Sisa cuti Anda ${bal.remaining} hari — pengajuan ${days} hari melebihi kuota.` };
+    }
+  }
+  await db.insert(leaveRequests).values({
+    employeeId: user.id,
+    type,
+    startDate,
+    endDate,
+    days,
+    reason,
+  });
+  revalidatePath("/izin");
+  revalidatePath("/hrd");
+  return { ok: true, message: `Pengajuan ${type} ${days} hari terkirim, menunggu persetujuan HRD.` };
+}
+
+export async function decideLeaveAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh memutuskan." };
+  if (!db) return noDb();
+  const id = String(formData.get("id") ?? "");
+  const decision = String(formData.get("decision") ?? "");
+  if (!["disetujui", "ditolak"].includes(decision)) return { ok: false, message: "Keputusan tidak dikenal." };
+  await db
+    .update(leaveRequests)
+    .set({ status: decision, decidedBy: user.name, decidedAt: new Date() })
+    .where(eq(leaveRequests.id, id));
+  revalidatePath("/izin");
+  revalidatePath("/hrd");
+  return { ok: true, message: `Pengajuan ${decision}.` };
+}
+
+/* ---------- Laporan Kerja (SPK) ---------- */
+
+export async function workReportAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user) return { ok: false, message: "Sesi habis. Silakan masuk lagi." };
+  if (!db) return noDb();
+  const tariffId = String(formData.get("tariffId") ?? "") || null;
+  const qty = toInt(formData.get("qty"), 0);
+  const note = String(formData.get("note") ?? "").trim() || null;
+  if (!tariffId || qty <= 0) {
+    return { ok: false, message: "Pilih jenis pekerjaan dan isi jumlah hasil (lebih dari 0)." };
+  }
+  const tariffRows = await db.select().from(workTariffs).where(eq(workTariffs.id, tariffId)).limit(1);
+  const tariff = tariffRows[0];
+  if (!tariff) return { ok: false, message: "Jenis pekerjaan tidak ditemukan." };
+  await db.insert(workReports).values({
+    employeeId: user.id,
+    date: todayWib(),
+    tariffId,
+    kind: tariff.group,
+    qty,
+    note,
+  });
+  revalidatePath("/kerja");
+  revalidatePath("/hrd");
+  return { ok: true, message: `Laporan kerja tersimpan: ${qty} ${tariff.unit} ${tariff.name} — menunggu persetujuan HRD.` };
+}
+
+export async function decideWorkReportAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh memutuskan." };
+  if (!db) return noDb();
+  const id = String(formData.get("id") ?? "");
+  const decision = String(formData.get("decision") ?? "");
+  if (!["disetujui", "ditolak"].includes(decision)) return { ok: false, message: "Keputusan tidak dikenal." };
+  await db
+    .update(workReports)
+    .set({ status: decision, decidedBy: user.name, decidedAt: new Date() })
+    .where(eq(workReports.id, id));
+  revalidatePath("/kerja");
+  revalidatePath("/hrd");
+  return { ok: true, message: `Laporan kerja ${decision}.` };
+}
+
+/* ---------- Admin: Karyawan ---------- */
+
+export async function addEmployeeAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh menambah karyawan." };
+  if (!db) return noDb();
+  const name = String(formData.get("name") ?? "").trim();
+  const pin = String(formData.get("pin") ?? "");
+  if (!name || pin.length < 4) {
+    return { ok: false, message: "Isi nama karyawan dan PIN (minimal 4 digit)." };
+  }
+  const radiusRaw = String(formData.get("radiusMeters") ?? "").trim();
+  await db.insert(employees).values({
+    name,
+    type: String(formData.get("type") ?? "manufaktur"),
+    role: String(formData.get("role") ?? "karyawan"),
+    salaryMode: String(formData.get("salaryMode") ?? "bulanan"),
+    baseSalary: toInt(formData.get("baseSalary"), 0),
+    positionAllowance: toInt(formData.get("positionAllowance"), 0),
+    tenureAllowance: toInt(formData.get("tenureAllowance"), 0),
+    monthlyPcsTarget: toInt(formData.get("monthlyPcsTarget"), 0),
+    clockInTime: String(formData.get("clockInTime") ?? "08:00") || "08:00",
+    radiusMeters: radiusRaw ? toInt(radiusRaw, 0) || null : null,
+    allowOutsideArea: formData.get("allowOutsideArea") === "on",
+    pinHash: hashPin(pin),
+    annualLeaveQuota: toInt(formData.get("annualLeaveQuota"), 12),
+  });
+  revalidatePath("/admin");
+  return { ok: true, message: `Karyawan ${name} ditambahkan. Beri tahu PIN-nya secara langsung — PIN tidak ditampilkan di sini.` };
+}
+
+export async function setEmployeePinAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengatur PIN." };
+  if (!db) return noDb();
+  const id = String(formData.get("id") ?? "");
+  const pin = String(formData.get("pin") ?? "");
+  if (!id || pin.length < 4) return { ok: false, message: "PIN baru minimal 4 digit." };
+  await db.update(employees).set({ pinHash: hashPin(pin) }).where(eq(employees.id, id));
+  revalidatePath("/admin");
+  return { ok: true, message: "PIN karyawan diperbarui." };
+}
+
+export async function toggleEmployeeAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengubah status karyawan." };
+  if (!db) return noDb();
+  const id = String(formData.get("id") ?? "");
+  const active = formData.get("active") === "true";
+  if (id === user.id && !active) return { ok: false, message: "Anda tidak bisa menonaktifkan akun sendiri." };
+  await db.update(employees).set({ active }).where(eq(employees.id, id));
+  revalidatePath("/admin");
+  return { ok: true, message: active ? "Karyawan diaktifkan." : "Karyawan dinonaktifkan." };
+}
+
+/* ---------- Admin: Tarif borongan ---------- */
+
+export async function saveTariffAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengubah tarif." };
+  if (!db) return noDb();
+  const id = String(formData.get("id") ?? "") || null;
+  const code = String(formData.get("code") ?? "").trim();
+  const name = String(formData.get("name") ?? "").trim();
+  const fee = toInt(formData.get("fee"), 0);
+  if (!code || !name || fee < 0) return { ok: false, message: "Lengkapi kode, nama, dan tarif (Rp)." };
+  const values = {
+    code,
+    name,
+    group: String(formData.get("group") ?? "produksi"),
+    fee,
+    unit: String(formData.get("unit") ?? "pcs") || "pcs",
+    active: true,
+  };
+  if (id) {
+    await db.update(workTariffs).set(values).where(eq(workTariffs.id, id));
+  } else {
+    await db.insert(workTariffs).values(values).onConflictDoNothing();
+  }
+  revalidatePath("/admin/tarif");
+  revalidatePath("/kerja");
+  return { ok: true, message: `Tarif ${name} tersimpan (Rp${fee.toLocaleString("id-ID")}/${values.unit}).` };
+}
+
+export async function toggleTariffAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengubah tarif." };
+  if (!db) return noDb();
+  const id = String(formData.get("id") ?? "");
+  const active = formData.get("active") === "true";
+  await db.update(workTariffs).set({ active }).where(eq(workTariffs.id, id));
+  revalidatePath("/admin/tarif");
+  return { ok: true, message: active ? "Tarif diaktifkan." : "Tarif dinonaktifkan." };
+}
+
+/* ---------- Admin: Hari libur & Pengaturan ---------- */
+
+export async function addHolidayAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengatur hari libur." };
+  if (!db) return noDb();
+  const date = String(formData.get("date") ?? "");
+  const description = String(formData.get("description") ?? "").trim();
+  if (!date) return { ok: false, message: "Isi tanggal libur." };
+  await db.insert(holidays).values({ date, description }).onConflictDoNothing();
+  revalidatePath("/admin/libur");
+  return { ok: true, message: `Hari libur ${date} ditambahkan.` };
+}
+
+export async function deleteHolidayAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengatur hari libur." };
+  if (!db) return noDb();
+  await db.delete(holidays).where(eq(holidays.id, String(formData.get("id") ?? "")));
+  revalidatePath("/admin/libur");
+  return { ok: true, message: "Hari libur dihapus." };
+}
+
+export async function saveSettingsAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengubah pengaturan." };
+  if (!db) return noDb();
+  const keys = ["company_name", "office_lat", "office_lng", "default_radius_m", "default_clock_in"];
+  for (const key of keys) {
+    const value = String(formData.get(key) ?? "").trim();
+    await db
+      .insert(settings)
+      .values({ key, value })
+      .onConflictDoUpdate({ target: settings.key, set: { value, updatedAt: new Date() } });
+  }
+  revalidatePath("/admin/pengaturan");
+  revalidatePath("/absen");
+  return { ok: true, message: "Pengaturan tersimpan." };
+}

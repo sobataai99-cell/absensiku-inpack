@@ -1,0 +1,90 @@
+/**
+ * Terapkan migrasi Drizzle ke Neon lewat HTTP driver, lalu VERIFIKASI tabel benar-benar ada.
+ * Kenapa tidak `drizzle-kit migrate`: dengan driver HTTP @neondatabase/serverless,
+ * drizzle-kit migrate bisa exit 0 tanpa membuat tabel. Skrip ini menjalankan tiap
+ * pernyataan SQL satu per satu dan memeriksa information_schema sesudahnya.
+ *
+ * Jalankan:  npm run db:apply   (butuh DATABASE_URL di .env.local)
+ */
+import "dotenv/config";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { neon } from "@neondatabase/serverless";
+
+const EXPECTED_TABLES = [
+  "employees",
+  "absensi_sessions",
+  "media_uploads",
+  "attendance_logs",
+  "leave_requests",
+  "work_tariffs",
+  "work_reports",
+  "holidays",
+  "settings",
+];
+
+function splitStatements(sql: string): string[] {
+  // File migrasi Drizzle memisahkan pernyataan dengan "--> statement-breakpoint".
+  // JANGAN split pada ";\n" lalu membuang potongan yang diawali "--": potongan
+  // setelah breakpoint diawali marker itu, sehingga semua CREATE TABLE sesudah
+  // yang pertama ikut terbuang (bug yang membuat hanya absensi_sessions terbentuk).
+  return sql
+    .split("--> statement-breakpoint")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && !s.startsWith("--"))
+    .map((s) => (s.endsWith(";") ? s : `${s};`));
+}
+
+async function main() {
+  const url = process.env.DATABASE_URL;
+  if (!url) throw new Error("DATABASE_URL belum diisi di .env.local");
+  const sql = neon(url);
+
+  const drizzleDir = join(process.cwd(), "drizzle");
+  const journal = JSON.parse(readFileSync(join(drizzleDir, "meta", "_journal.json"), "utf8")) as {
+    entries: { tag: string }[];
+  };
+  const files = journal.entries.map((e) => `${e.tag}.sql`);
+  const existing = new Set(readdirSync(drizzleDir).filter((f) => f.endsWith(".sql")));
+  const missing = files.filter((f) => !existing.has(f));
+  if (missing.length > 0) throw new Error(`File migrasi tidak ditemukan: ${missing.join(", ")}`);
+
+  await sql.query(
+    `CREATE TABLE IF NOT EXISTS absensi_migrations (tag text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`,
+  );
+  const appliedRows = (await sql.query(`SELECT tag FROM absensi_migrations`)) as { tag: string }[];
+  const applied = new Set(appliedRows.map((r) => r.tag));
+
+  for (const file of files) {
+    const tag = file.replace(/\.sql$/, "");
+    if (applied.has(tag)) {
+      console.log(`Lewati (sudah diterapkan): ${file}`);
+      continue;
+    }
+    const content = readFileSync(join(drizzleDir, file), "utf8");
+    const statements = splitStatements(content);
+    for (const stmt of statements) {
+      await sql.query(stmt);
+    }
+    await sql.query(`INSERT INTO absensi_migrations (tag) VALUES ($1)`, [tag]);
+    console.log(`Diterapkan: ${file} (${statements.length} pernyataan)`);
+  }
+
+  // Verifikasi: tabel benar-benar ada di database.
+  const rows = (await sql.query(
+    `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1)`,
+    [EXPECTED_TABLES],
+  )) as { table_name: string }[];
+  const found = new Set(rows.map((r) => r.table_name));
+  const absent = EXPECTED_TABLES.filter((t) => !found.has(t));
+  console.log(`Tabel ditemukan (${found.size}/${EXPECTED_TABLES.length}): ${[...found].sort().join(", ")}`);
+  if (absent.length > 0) {
+    throw new Error(`VERIFIKASI GAGAL — tabel belum ada: ${absent.join(", ")}`);
+  }
+  console.log("Migrasi OK: semua tabel AbsensiKu ada di database.");
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
