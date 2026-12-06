@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import AppShell from "@/components/AppShell";
-import { getCurrentUser } from "@/lib/session";
 import "./globals.css";
 
 const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
@@ -12,12 +11,15 @@ export const metadata: Metadata = {
   description: "AbsensiKu: absen masuk/pulang dengan foto selfie dan GPS, izin & cuti, laporan kerja harian, panel HRD dan admin untuk Inpack Solution.",
 };
 
-export default async function RootLayout({ children }: LayoutProps<"/">) {
-  const user = await getCurrentUser();
+// Layout root SENGAJA statis: TIDAK membaca sesi login (cookies).
+// Kalau layout membaca sesi, build produksi gagal di halaman /_not-found
+// (Next.js 16 + cacheComponents). Info pengguna diambil AppShell sendiri
+// lewat /api/me (lihat src/app/api/me/route.ts).
+export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="id" className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}>
       <body className="min-h-full bg-ivory text-slate-900">
-        <AppShell user={user ? { name: user.name, role: user.role } : null}>{children}</AppShell>
+        <AppShell user={null}>{children}</AppShell>
       </body>
     </html>
   );
