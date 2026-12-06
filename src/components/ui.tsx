@@ -26,9 +26,11 @@ const TONES: Record<string, string> = {
 
 export function StatCard({ tone, label, value, sub }: { tone: string; label: string; value: React.ReactNode; sub?: string }) {
   return (
-    <div className={`rounded-2xl bg-gradient-to-br ${TONES[tone] ?? TONES.blue} p-5 text-white shadow-md`}>
+    <div className={`rounded-2xl bg-gradient-to-br ${TONES[tone] ?? TONES.blue} p-4 text-white shadow-md sm:p-5`}>
       <p className="text-xs font-bold uppercase tracking-widest text-white/80">{label}</p>
-      <p className="mt-1 text-3xl font-bold tracking-tight">{value}</p>
+      {/* Angka mengecil otomatis di layar kecil (clamp mengikuti lebar layar),
+          jadi nilai panjang tidak pernah keluar dari kartu di HP. */}
+      <p className="mt-1 text-[clamp(1rem,5vw,1.875rem)] leading-tight font-bold break-words tracking-tight">{value}</p>
       {sub && <p className="mt-1 text-xs text-white/75">{sub}</p>}
     </div>
   );
