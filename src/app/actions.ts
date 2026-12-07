@@ -19,7 +19,7 @@ import {
 import { hashPin, randomToken, verifyPin } from "@/lib/auth";
 import { checkGps } from "@/lib/geo";
 import { getCurrentUser, isAdmin, isHrd, SESSION_COOKIE, SESSION_DAYS } from "@/lib/session";
-import { getLeaveBalance, getSettingsMap, settingNum, timeWib, todayWib } from "@/lib/data";
+import { getLeaveBalance, getSettingsMap, nextStageFromLogs, settingNum, timeWib, todayWib } from "@/lib/data";
 
 export type ActionResult = { ok: boolean; message: string };
 
@@ -72,6 +72,13 @@ export async function logoutAction(): Promise<void> {
 
 const CLOCK_KINDS = ["masuk", "istirahat", "pulang", "lembur"] as const;
 
+/**
+ * Satu tombol pintar: jenis ketukan DITENTUKAN SERVER dari log hari ini
+ * (masuk → istirahat keluar → istirahat masuk → pulang → selesai).
+ * Kiriman klien yang tidak sesuai urutan ditolak; ketukan dobel ditolak;
+ * antar ketukan ada jeda (cooldown) 1 menit, seperti aplikasi lama.
+ * Lembur hanya sesudah pulang (belum dibuka di tombol pintar — Tahap 3).
+ */
 export async function clockAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
   const user = await getCurrentUser();
   if (!user) return { ok: false, message: "Sesi habis. Silakan masuk lagi." };
@@ -88,15 +95,42 @@ export async function clockAction(_prev: ActionResult, formData: FormData): Prom
   const note = String(formData.get("note") ?? "").trim() || null;
   const date = todayWib();
 
-  // Foto selfie WAJIB untuk absen masuk.
-  if (kind === "masuk" && !photo) {
-    return { ok: false, message: "Foto selfie wajib sebelum absen masuk. Ambil foto dulu." };
+  const todayLogs = await db
+    .select()
+    .from(attendanceLogs)
+    .where(and(eq(attendanceLogs.employeeId, user.id), eq(attendanceLogs.date, date)));
+
+  // Cooldown 1 menit sejak ketukan terakhir (jenis apa pun).
+  const lastClock = todayLogs.reduce<Date | null>(
+    (acc, l) => (!acc || l.clockTime > acc ? l.clockTime : acc),
+    null,
+  );
+  if (lastClock && Date.now() - lastClock.getTime() < 60_000) {
+    return { ok: false, message: "Absensi terjeda selama 1 menit. Tunggu sebentar lalu coba lagi." };
+  }
+
+  // Tahap berikutnya ditentukan server — tolak bila tidak sesuai urutan.
+  const stage = nextStageFromLogs(todayLogs);
+  if (kind === "lembur") {
+    const hasPulang = todayLogs.some((l) => l.kind === "pulang");
+    const hasLembur = todayLogs.some((l) => l.kind === "lembur");
+    if (!hasPulang) return { ok: false, message: "Lembur hanya bisa dicatat sesudah absen pulang." };
+    if (hasLembur) return { ok: false, message: "Lembur hari ini sudah tercatat." };
+  } else if (stage.type === "selesai") {
+    return { ok: false, message: "Absensi hari ini selesai. Anda sudah absen pulang." };
+  } else if (kind !== stage.type) {
+    return { ok: false, message: "Tahapan absen tidak sesuai urutan. Muat ulang halaman lalu coba lagi." };
+  }
+
+  // Foto selfie WAJIB untuk tiap ketukan tombol pintar (masuk/istirahat/pulang).
+  if ((kind === "masuk" || kind === "istirahat" || kind === "pulang") && !photo) {
+    return { ok: false, message: "Foto selfie wajib sebelum absen. Pastikan kamera aktif lalu tekan tombol absen." };
   }
   let photoId: string | null = null;
   if (photo) {
     const m = photo.match(/^data:(image\/[a-z]+);base64,(.+)$/);
     if (!m || m[2].length > 700000) {
-      return { ok: false, message: "Foto tidak valid atau terlalu besar (maks ~500 KB). Ambil ulang." };
+      return { ok: false, message: "Foto tidak valid atau terlalu besar (maks ~500 KB). Coba lagi." };
     }
     const inserted = await db
       .insert(mediaUploads)
@@ -126,11 +160,7 @@ export async function clockAction(_prev: ActionResult, formData: FormData): Prom
     const now = timeWib();
     if (now > user.clockInTime) dayStatus = "terlambat";
   } else {
-    const today = await db
-      .select()
-      .from(attendanceLogs)
-      .where(and(eq(attendanceLogs.employeeId, user.id), eq(attendanceLogs.date, date)));
-    const masuk = today.find((l) => l.kind === "masuk");
+    const masuk = todayLogs.find((l) => l.kind === "masuk");
     if (masuk) dayStatus = masuk.dayStatus;
   }
 
@@ -151,11 +181,16 @@ export async function clockAction(_prev: ActionResult, formData: FormData): Prom
   revalidatePath("/absen");
   revalidatePath("/rekap");
   revalidatePath("/hrd");
-  const label = { masuk: "masuk", istirahat: "istirahat", pulang: "pulang", lembur: "lembur" }[kind];
+  const label =
+    kind === "istirahat"
+      ? stage.type === "istirahat" && stage.sub === "B-IN"
+        ? "Istirahat masuk"
+        : "Istirahat keluar"
+      : { masuk: "Absen masuk", pulang: "Absen pulang", lembur: "Lembur" }[kind] ?? kind;
   return {
     ok: true,
     message:
-      `Absen ${label} tercatat pukul ${timeWib()} WIB` +
+      `${label} tercatat pukul ${timeWib()} WIB` +
       (dayStatus === "terlambat" ? " — status: Terlambat." : " — status: Hadir.") +
       (verdict.status === "diizinkan_luar_area" ? " (Di luar area — diizinkan.)" : "") +
       (verdict.status === "tanpa_gps" ? " (Lokasi kantor belum diatur / GPS tidak terbaca.)" : ""),

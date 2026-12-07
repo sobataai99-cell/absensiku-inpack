@@ -12,6 +12,16 @@ body {
   background: #dbe3ef;
   color: #0a0f38;
   font-family: var(--font-geist-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Jam besar layar absen (aplikasi lama: 32px tebal). */
+.clock-big {
+  font-size: 32px;
+  line-height: 1.1;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
 }
 
 ::selection {

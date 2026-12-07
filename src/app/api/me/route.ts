@@ -10,6 +10,6 @@ import { getCurrentUser } from "@/lib/session";
 export async function GET() {
   const u = await getCurrentUser();
   return Response.json({
-    user: u ? { name: u.name, role: u.role } : null,
+    user: u ? { name: u.name, role: u.role, type: u.type } : null,
   });
 }

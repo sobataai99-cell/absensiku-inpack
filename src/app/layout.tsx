@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import AppShell from "@/components/AppShell";
 import "./globals.css";
@@ -9,6 +9,12 @@ const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"]
 export const metadata: Metadata = {
   title: "AbsensiKu — Absensi & Payroll Hybrid | Inpack Solution",
   description: "AbsensiKu: absen masuk/pulang dengan foto selfie dan GPS, izin & cuti, laporan kerja harian, panel HRD dan admin untuk Inpack Solution.",
+};
+
+/** Tampilan HP (mobile-first, seperti aplikasi lama). Tanpa maximum-scale: zoom tetap bisa dipakai. */
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
 };
 
 // Layout root SENGAJA statis: TIDAK membaca sesi login (cookies).

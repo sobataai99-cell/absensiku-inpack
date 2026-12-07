@@ -154,3 +154,62 @@ export async function isHoliday(date: string): Promise<boolean> {
   const rows = await db.select().from(holidays).where(eq(holidays.date, date)).limit(1);
   return rows.length > 0;
 }
+
+/* ---------- Tahap berikutnya & rekap mingguan (tombol pintar) ---------- */
+
+/** Urutan tombol pintar (ditentukan server, seperti aplikasi lama):
+ * masuk (IN) → istirahat ke-1 (B-OUT) → istirahat ke-2 (B-IN) → pulang (OUT) → selesai. */
+export type NextStage =
+  | { type: "masuk"; label: string }
+  | { type: "istirahat"; sub: "B-OUT" | "B-IN"; label: string }
+  | { type: "pulang"; label: string }
+  | { type: "selesai"; label: string };
+
+export function nextStageFromLogs(logs: Array<{ kind: string }>): NextStage {
+  const has = (k: string) => logs.some((l) => l.kind === k);
+  const istirahatCount = logs.filter((l) => l.kind === "istirahat").length;
+  if (!has("masuk")) return { type: "masuk", label: "ABSEN MASUK (IN)" };
+  if (has("pulang")) return { type: "selesai", label: "Absensi hari ini selesai" };
+  if (istirahatCount === 0) return { type: "istirahat", sub: "B-OUT", label: "ISTIRAHAT KELUAR (B-OUT)" };
+  if (istirahatCount === 1) return { type: "istirahat", sub: "B-IN", label: "ISTIRAHAT MASUK (B-IN)" };
+  return { type: "pulang", label: "ABSEN PULANG (OUT)" };
+}
+
+export async function getNextStage(employeeId: string, date: string): Promise<NextStage> {
+  const logs = await getLogsForEmployee(employeeId, date, date);
+  return nextStageFromLogs(logs);
+}
+
+export type WeekDay = {
+  date: string;
+  in: string | null;
+  bOut: string | null;
+  bIn: string | null;
+  out: string | null;
+  status: string;
+};
+
+/** Rekap 7 hari terakhir (hari ini + 6 hari sebelumnya), untuk layar absen. */
+export async function getWeekRecap(employeeId: string): Promise<WeekDay[]> {
+  const days: WeekDay[] = [];
+  const now = Date.now();
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now - i * 24 * 60 * 60 * 1000);
+    const dateStr = d.toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
+    const logs = await getLogsForEmployee(employeeId, dateStr, dateStr);
+    const at = (k: string, idx = 0) => {
+      const found = logs.filter((l) => l.kind === k);
+      return found[idx] ? timeWib(found[idx].clockTime) : null;
+    };
+    const masuk = logs.find((l) => l.kind === "masuk");
+    days.push({
+      date: dateStr,
+      in: at("masuk"),
+      bOut: at("istirahat", 0),
+      bIn: at("istirahat", 1),
+      out: at("pulang"),
+      status: masuk ? (DAY_STATUS_LABEL[masuk.dayStatus] ?? masuk.dayStatus) : "—",
+    });
+  }
+  return days;
+}
