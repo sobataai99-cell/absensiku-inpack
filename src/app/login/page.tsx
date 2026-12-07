@@ -15,12 +15,7 @@ export default async function LoginPage() {
     <div className="flex min-h-screen items-center justify-center px-4 py-10">
       <div className="w-full max-w-md space-y-6">
         <div className="text-center">
-          <div className="mx-auto w-64 max-w-full rounded-2xl bg-white p-3 shadow-md">
-            <img src="/inpack-logo.jpg" alt="Inpack Solution" className="h-auto w-full" />
-          </div>
-        </div>
-        <div className="text-center">
-          <img src="/logo.png" alt="Logo AbsensiKu" className="mx-auto h-16 w-auto rounded-2xl bg-white p-2 shadow-md" />
+          <img src="/logo.png" alt="Logo AbsensiKu" className="mx-auto h-32 w-auto rounded-2xl bg-white p-2 shadow-md" />
           <h1 className="mt-3 text-2xl font-bold tracking-tight text-[#0a0f38]">AbsensiKu</h1>
           <p className="mt-1 text-sm text-[#4a5a7d]">Absensi &amp; Payroll Hybrid</p>
         </div>
@@ -35,6 +30,12 @@ export default async function LoginPage() {
           ) : (
             <LoginForm employees={employees.map((e) => ({ id: e.id, name: e.name, role: e.role }))} />
           )}
+        </div>
+        <div className="text-center">
+          <p className="text-xs text-slate-400">Digunakan oleh</p>
+          <div className="mx-auto mt-2 w-32 max-w-full rounded-2xl bg-white p-2 shadow-md">
+            <img src="/inpack-logo.jpg" alt="Inpack Solution" className="h-auto w-full" />
+          </div>
         </div>
         <div className="text-center">
           <p className="text-[11px] leading-tight text-slate-500">by</p>

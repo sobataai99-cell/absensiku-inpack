@@ -10,8 +10,10 @@ const STATUS_LABEL: Record<string, string> = { menunggu: "Menunggu", disetujui: 
 export default async function KerjaPage() {
   await connection();
   const user = await requireUser();
-  const tariffs = (await getTariffs()).filter((t) => t.active);
-  const mine = await getWorkReports(user.id);
+  // Tarif dan laporan tidak saling bergantung — jalankan paralel supaya
+  // halaman tidak menunggu dua round-trip database berurutan.
+  const [tariffsAll, mine] = await Promise.all([getTariffs(), getWorkReports(user.id)]);
+  const tariffs = tariffsAll.filter((t) => t.active);
   return (
     <div className="space-y-6">
       <section>

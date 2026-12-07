@@ -25,10 +25,15 @@ export default async function AbsenPage() {
   await connection();
   const user = await requireUser();
   const today = todayWib();
-  const logs = await getLogsForEmployee(user.id, today, today);
-  const next = await getNextStage(user.id, today);
-  const week = await getWeekRecap(user.id);
-  const cfg = await getSettingsMap();
+  // Tiga query independen dijalankan PARALEL (bukan berurutan): log hari ini,
+  // rekap 7 hari (satu query rentang), dan pengaturan. Tahap berikutnya
+  // dihitung dari `logs` yang sudah diambil — tidak query ulang.
+  const [logs, week, cfg] = await Promise.all([
+    getLogsForEmployee(user.id, today, today),
+    getWeekRecap(user.id),
+    getSettingsMap(),
+  ]);
+  const next = await getNextStage(user.id, today, logs);
   const officeLatRaw = cfg.office_lat ? Number(cfg.office_lat) : NaN;
   const officeLngRaw = cfg.office_lng ? Number(cfg.office_lng) : NaN;
   const office = {

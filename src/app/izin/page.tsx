@@ -11,8 +11,10 @@ export default async function IzinPage() {
   await connection();
   const user = await requireUser();
   const year = new Date().getFullYear();
-  const balance = await getLeaveBalance(user.id, year);
-  const mine = await getLeavesForEmployee(user.id);
+  const [balance, mine] = await Promise.all([
+    getLeaveBalance(user.id, year),
+    getLeavesForEmployee(user.id),
+  ]);
   return (
     <div className="space-y-6">
       <section>

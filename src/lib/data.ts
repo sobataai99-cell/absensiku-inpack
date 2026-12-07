@@ -175,9 +175,14 @@ export function nextStageFromLogs(logs: Array<{ kind: string }>): NextStage {
   return { type: "pulang", label: "ABSEN PULANG (OUT)" };
 }
 
-export async function getNextStage(employeeId: string, date: string): Promise<NextStage> {
-  const logs = await getLogsForEmployee(employeeId, date, date);
-  return nextStageFromLogs(logs);
+export async function getNextStage(
+  employeeId: string,
+  date: string,
+  logs?: Array<{ kind: string }>,
+): Promise<NextStage> {
+  // Bila log hari ini sudah diambil pemanggil, pakai itu — jangan query dua kali.
+  const rows = logs ?? (await getLogsForEmployee(employeeId, date, date));
+  return nextStageFromLogs(rows);
 }
 
 export type WeekDay = {
@@ -189,27 +194,45 @@ export type WeekDay = {
   status: string;
 };
 
-/** Rekap 7 hari terakhir (hari ini + 6 hari sebelumnya), untuk layar absen. */
-export async function getWeekRecap(employeeId: string): Promise<WeekDay[]> {
-  const days: WeekDay[] = [];
-  const now = Date.now();
-  for (let i = 6; i >= 0; i--) {
-    const d = new Date(now - i * 24 * 60 * 60 * 1000);
-    const dateStr = d.toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
-    const logs = await getLogsForEmployee(employeeId, dateStr, dateStr);
+/** Murni (tanpa DB): susun rekap mingguan dari baris log + daftar tanggal. */
+export function weekRecapFromLogs(
+  logs: Array<{ date: string; kind: string; clockTime: Date; dayStatus: string }>,
+  dates: string[],
+): WeekDay[] {
+  const byDate = new Map<string, typeof logs>();
+  for (const l of logs) {
+    const arr = byDate.get(l.date);
+    if (arr) arr.push(l);
+    else byDate.set(l.date, [l]);
+  }
+  return dates.map((dateStr) => {
+    const dayLogs = byDate.get(dateStr) ?? [];
     const at = (k: string, idx = 0) => {
-      const found = logs.filter((l) => l.kind === k);
+      const found = dayLogs.filter((l) => l.kind === k);
       return found[idx] ? timeWib(found[idx].clockTime) : null;
     };
-    const masuk = logs.find((l) => l.kind === "masuk");
-    days.push({
+    const masuk = dayLogs.find((l) => l.kind === "masuk");
+    return {
       date: dateStr,
       in: at("masuk"),
       bOut: at("istirahat", 0),
       bIn: at("istirahat", 1),
       out: at("pulang"),
       status: masuk ? (DAY_STATUS_LABEL[masuk.dayStatus] ?? masuk.dayStatus) : "—",
-    });
+    };
+  });
+}
+
+/** Rekap 7 hari terakhir (hari ini + 6 hari sebelumnya), untuk layar absen.
+ * SATU query rentang tanggal (bukan 7 query berurutan), lalu dikelompokkan
+ * per tanggal di memori. */
+export async function getWeekRecap(employeeId: string): Promise<WeekDay[]> {
+  const now = Date.now();
+  const dates: string[] = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now - i * 24 * 60 * 60 * 1000);
+    dates.push(d.toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" }));
   }
-  return days;
+  const logs = await getLogsForEmployee(employeeId, dates[0], dates[dates.length - 1]);
+  return weekRecapFromLogs(logs, dates);
 }
