@@ -17,5 +17,5 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!login|_next/static|_next/image|favicon.ico|favicon.png|icon.png|logo.png|rancang-alur.png).*)"],
+  matcher: ["/((?!login|_next/static|_next/image|favicon.ico|favicon.png|icon.png|logo.png|rancang-alur.png|inpack-logo.jpg).*)"],
 };
