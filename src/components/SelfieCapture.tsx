@@ -53,7 +53,7 @@ export default function SelfieCapture({ userName, nextStage, lastPunchAt, office
   const [gpsError, setGpsError] = useState("");
   const [uploadPhoto, setUploadPhoto] = useState<string>("");
   const [localError, setLocalError] = useState("");
-  const [cooldownLeft, setCooldownLeft] = useState(0);
+  const [inCooldown, setInCooldown] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -72,19 +72,21 @@ export default function SelfieCapture({ userName, nextStage, lastPunchAt, office
     return () => clearInterval(t);
   }, []);
 
-  /* Cooldown 1 menit sejak ketukan terakhir. */
+  /* Selama 1 menit sejak ketukan terakhir, tombol tahap berikutnya
+     tampil NONAKTIF (abu-abu) — TANPA angka hitung mundur apa pun. */
   useEffect(() => {
     if (!lastPunchAt) {
-      setCooldownLeft(0);
+      setInCooldown(false);
       return;
     }
-    const tick = () => {
-      const left = Math.ceil(60 - (Date.now() - new Date(lastPunchAt).getTime()) / 1000);
-      setCooldownLeft(left > 0 ? left : 0);
-    };
-    tick();
-    const t = setInterval(tick, 1000);
-    return () => clearInterval(t);
+    const remaining = 60_000 - (Date.now() - new Date(lastPunchAt).getTime());
+    if (remaining <= 0) {
+      setInCooldown(false);
+      return;
+    }
+    setInCooldown(true);
+    const t = setTimeout(() => setInCooldown(false), remaining);
+    return () => clearTimeout(t);
   }, [lastPunchAt]);
 
   function stopCamera() {
@@ -247,8 +249,8 @@ export default function SelfieCapture({ userName, nextStage, lastPunchAt, office
   function handlePunch() {
     setLocalError("");
     if (done || pending) return;
-    if (cooldownLeft > 0) {
-      setLocalError(`Absensi terjeda selama 1 menit. Tunggu ${cooldownLeft} detik lagi.`);
+    if (inCooldown) {
+      setLocalError("Absensi baru saja tercatat, coba lagi sebentar lagi.");
       return;
     }
     const photo = captureFromVideo() ?? uploadPhoto;
@@ -356,18 +358,16 @@ export default function SelfieCapture({ userName, nextStage, lastPunchAt, office
         <button
           type="button"
           onClick={handlePunch}
-          disabled={done || pending || cooldownLeft > 0}
+          disabled={done || pending || inCooldown}
           className={`w-full rounded-2xl px-4 py-4 text-base font-extrabold text-white shadow-lg transition disabled:cursor-not-allowed disabled:opacity-60 ${
-            done ? "bg-slate-500" : stageTone
+            done || inCooldown ? "bg-slate-400" : stageTone
           }`}
         >
           {pending
             ? "Mengirim Absensi…"
             : done
               ? "✓ Absensi hari ini selesai"
-              : cooldownLeft > 0
-                ? `⏳ Tunggu ${cooldownLeft} dtk`
-                : `📸 ${nextStage.label}`}
+              : `📸 ${nextStage.label}`}
         </button>
         {!done && (
           <p className="mt-2 text-center text-xs text-slate-500">

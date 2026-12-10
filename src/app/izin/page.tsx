@@ -44,6 +44,7 @@ export default async function IzinPage() {
                   </span>
                 </div>
                 <p className="mt-1 text-sm text-[#4a5a7d]">{l.reason}</p>
+                {l.note ? <p className="mt-1 text-xs text-[#4a5a7d]">{l.note}</p> : null}
                 {l.decidedBy && <p className="mt-1 text-xs text-slate-500">Diputuskan oleh {l.decidedBy}{l.decidedAt ? ` • ${new Date(l.decidedAt).toLocaleDateString("id-ID")}` : ""}</p>}
               </li>
             ))}

@@ -19,7 +19,22 @@ import {
 import { hashPin, randomToken, verifyPin } from "@/lib/auth";
 import { checkGps } from "@/lib/geo";
 import { getCurrentUser, isAdmin, isHrd, SESSION_COOKIE, SESSION_DAYS } from "@/lib/session";
-import { getLeaveBalance, getSettingsMap, nextStageFromLogs, settingNum, timeWib, todayWib } from "@/lib/data";
+import {
+  LEAVE_TYPE_LABEL,
+  getEmployeeById,
+  getLeaveBalance,
+  getSettingsMap,
+  isHoliday,
+  nextStageFromLogs,
+  settingNum,
+  timeWib,
+  todayWib,
+} from "@/lib/data";
+
+/** Apakah tanggal ini hari Minggu (dicek tengah hari WIB supaya zona waktu tidak menggeser hari). */
+function isSundayWib(date: string): boolean {
+  return new Date(`${date}T12:00:00+07:00`).getDay() === 0;
+}
 
 export type ActionResult = { ok: boolean; message: string };
 
@@ -106,7 +121,7 @@ export async function clockAction(_prev: ActionResult, formData: FormData): Prom
     null,
   );
   if (lastClock && Date.now() - lastClock.getTime() < 60_000) {
-    return { ok: false, message: "Absensi terjeda selama 1 menit. Tunggu sebentar lalu coba lagi." };
+    return { ok: false, message: "Absensi baru saja tercatat, coba lagi sebentar lagi." };
   }
 
   // Tahap berikutnya ditentukan server — tolak bila tidak sesuai urutan.
@@ -160,7 +175,10 @@ export async function clockAction(_prev: ActionResult, formData: FormData): Prom
     const now = timeWib();
     if (now > user.clockInTime) dayStatus = "terlambat";
   } else {
-    const masuk = todayLogs.find((l) => l.kind === "masuk");
+    // Status hari mengikuti ketukan masuk — utamakan masuk sungguhan, bukan catatan Tanpa Kabar.
+    const masuk =
+      todayLogs.find((l) => l.kind === "masuk" && l.dayStatus !== "tanpa_kabar") ??
+      todayLogs.find((l) => l.kind === "masuk");
     if (masuk) dayStatus = masuk.dayStatus;
   }
 
@@ -282,6 +300,136 @@ export async function decideLeaveAction(_prev: ActionResult, formData: FormData)
   revalidatePath("/izin");
   revalidatePath("/hrd");
   return { ok: true, message: `Pengajuan ${decision}.` };
+}
+
+/* ---------- Daftar Tidak Hadir (Panel HRD) — HRD dan Admin ---------- */
+
+/**
+ * Izin susulan yang ditentukan HRD/Admin untuk karyawan yang tidak masuk:
+ * jenis dari daftar jenis izin yang sudah ada, tanggal + alasan wajib,
+ * langsung DISETUJUI atas nama HRD/Admin yang menentukan (bukan menunggu).
+ * Penanda "susulan" disimpan di kolom note agar jejaknya jelas di riwayat.
+ */
+export async function susulanLeaveAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh menentukan izin susulan." };
+  if (!db) return noDb();
+  const employeeId = String(formData.get("employeeId") ?? "");
+  const date = String(formData.get("date") ?? "");
+  const type = String(formData.get("type") ?? "");
+  const reason = String(formData.get("reason") ?? "").trim();
+  if (!employeeId || !date || !["izin", "sakit", "cuti"].includes(type) || !reason) {
+    return { ok: false, message: "Lengkapi karyawan, tanggal, jenis izin, dan alasan." };
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > todayWib()) {
+    return { ok: false, message: "Tanggal tidak valid atau masih di masa depan." };
+  }
+  if (isSundayWib(date) || (await isHoliday(date))) {
+    return { ok: false, message: "Tanggal itu hari libur — tidak perlu izin susulan." };
+  }
+  const emp = await getEmployeeById(employeeId);
+  if (!emp) return { ok: false, message: "Karyawan tidak ditemukan." };
+  const logs = await db
+    .select()
+    .from(attendanceLogs)
+    .where(and(eq(attendanceLogs.employeeId, employeeId), eq(attendanceLogs.date, date)));
+  if (logs.some((l) => l.kind === "masuk" && l.dayStatus !== "tanpa_kabar")) {
+    return { ok: false, message: `${emp.name} sudah absen masuk pada ${date}.` };
+  }
+  const existing = await db
+    .select()
+    .from(leaveRequests)
+    .where(eq(leaveRequests.employeeId, employeeId));
+  if (existing.some((l) => l.status !== "ditolak" && l.startDate <= date && l.endDate >= date)) {
+    return { ok: false, message: `${emp.name} sudah punya pengajuan izin untuk ${date}.` };
+  }
+  if (type === "cuti") {
+    const bal = await getLeaveBalance(employeeId, new Date(`${date}T12:00:00+07:00`).getFullYear());
+    if (1 > bal.remaining) {
+      return { ok: false, message: `Sisa cuti ${emp.name} ${bal.remaining} hari — izin susulan cuti tidak bisa disimpan.` };
+    }
+  }
+  // Bila hari itu sempat ditandai Tanpa Kabar, penanda itu diganti izin ini
+  // (izin yang ditentukan HRD/Admin adalah keputusan akhirnya).
+  await db
+    .delete(attendanceLogs)
+    .where(
+      and(
+        eq(attendanceLogs.employeeId, employeeId),
+        eq(attendanceLogs.date, date),
+        eq(attendanceLogs.kind, "masuk"),
+        eq(attendanceLogs.dayStatus, "tanpa_kabar"),
+      ),
+    );
+  const label = LEAVE_TYPE_LABEL[type] ?? type;
+  await db.insert(leaveRequests).values({
+    employeeId,
+    type,
+    startDate: date,
+    endDate: date,
+    days: 1,
+    reason,
+    status: "disetujui",
+    decidedBy: user.name,
+    decidedAt: new Date(),
+    note: `Izin susulan — ditentukan ${user.name} pada ${todayWib()}.`,
+  });
+  revalidatePath("/hrd");
+  revalidatePath("/izin");
+  return { ok: true, message: `Izin susulan ${label} untuk ${emp.name} pada ${date} tersimpan (disetujui oleh ${user.name}).` };
+}
+
+/**
+ * Tandai karyawan sebagai Tanpa Kabar — memakai mekanisme pencatatan manual
+ * yang sudah ada: satu baris log absen manual (kind masuk), alasan wajib,
+ * nama pencatat (HRD/Admin yang sedang masuk) tersimpan. Bukan absen masuk
+ * sungguhan: tombol pintar dan rekap mengabaikan catatan ini bila karyawan
+ * datang belakangan dan absen masuk seperti biasa.
+ */
+export async function tanpaKabarAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh menandai Tanpa Kabar." };
+  if (!db) return noDb();
+  const employeeId = String(formData.get("employeeId") ?? "");
+  const date = String(formData.get("date") ?? "");
+  const reason = String(formData.get("reason") ?? "").trim();
+  if (!employeeId || !date || !reason) {
+    return { ok: false, message: "Lengkapi karyawan, tanggal, dan alasan." };
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > todayWib()) {
+    return { ok: false, message: "Tanggal tidak valid atau masih di masa depan." };
+  }
+  if (isSundayWib(date) || (await isHoliday(date))) {
+    return { ok: false, message: "Tanggal itu hari libur — tidak perlu ditandai." };
+  }
+  const emp = await getEmployeeById(employeeId);
+  if (!emp) return { ok: false, message: "Karyawan tidak ditemukan." };
+  const logs = await db
+    .select()
+    .from(attendanceLogs)
+    .where(and(eq(attendanceLogs.employeeId, employeeId), eq(attendanceLogs.date, date)));
+  if (logs.some((l) => l.kind === "masuk")) {
+    return { ok: false, message: `${emp.name} sudah tercatat pada ${date}.` };
+  }
+  const [hh, mm] = (emp.clockInTime || "08:00").split(":").map(Number);
+  const clockTime = new Date(
+    `${date}T${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:00+07:00`,
+  );
+  await db.insert(attendanceLogs).values({
+    employeeId,
+    date,
+    kind: "masuk",
+    clockTime,
+    gpsStatus: "tanpa_gps",
+    dayStatus: "tanpa_kabar",
+    note: reason,
+    recordedBy: user.name,
+    isManual: true,
+  });
+  revalidatePath("/hrd");
+  revalidatePath("/rekap");
+  revalidatePath("/absen");
+  return { ok: true, message: `${emp.name} ditandai Tanpa Kabar pada ${date} (dicatat oleh ${user.name}).` };
 }
 
 /* ---------- Laporan Kerja (SPK) ---------- */

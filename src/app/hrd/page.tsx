@@ -2,8 +2,10 @@ import { connection } from "next/server";
 import { hasDb } from "@/db";
 import { requireHrd } from "@/lib/session";
 import {
+  DAY_STATUS_LABEL,
   LEAVE_TYPE_LABEL,
   getEmployees,
+  getHolidays,
   getLeaveBalance,
   getLeaves,
   getLogsForDate,
@@ -12,27 +14,92 @@ import {
   timeWib,
   todayWib,
 } from "@/lib/data";
-import { decideLeaveAction, decideWorkReportAction, manualAttendanceAction } from "@/app/actions";
+import {
+  decideLeaveAction,
+  decideWorkReportAction,
+  manualAttendanceAction,
+  susulanLeaveAction,
+  tanpaKabarAction,
+} from "@/app/actions";
 import { Card, DbNotice, SectionTitle, StatCard, btnSecondary, inputCls } from "@/components/ui";
 import ActionForm from "@/components/ActionForm";
 
-export default async function HrdPage() {
+/** Label tanggal Indonesia, mis. "Rabu, 10 Desember 2026". */
+function labelTanggal(date: string): string {
+  return new Date(`${date}T12:00:00+07:00`).toLocaleDateString("id-ID", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    timeZone: "Asia/Jakarta",
+  });
+}
+
+/** Lencana status hari — dipakai rekap harian (termasuk Tanpa Kabar hasil penandaan manual). */
+function lencanaStatus(dayStatus: string): { cls: string; label: string } {
+  switch (dayStatus) {
+    case "hadir":
+      return { cls: "bg-emerald-50 text-emerald-700", label: "Hadir" };
+    case "terlambat":
+      return { cls: "bg-amber-50 text-amber-700", label: "Terlambat" };
+    case "tanpa_kabar":
+      return { cls: "bg-rose-50 text-rose-700", label: "Tanpa Kabar" };
+    case "izin":
+      return { cls: "bg-blue-50 text-blue-800", label: "Izin" };
+    case "sakit":
+      return { cls: "bg-sky-50 text-sky-700", label: "Sakit" };
+    case "cuti":
+      return { cls: "bg-violet-50 text-violet-700", label: "Cuti" };
+    default:
+      return { cls: "bg-slate-100 text-slate-700", label: DAY_STATUS_LABEL[dayStatus] ?? dayStatus };
+  }
+}
+
+export default async function HrdPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ tanggal?: string }>;
+}) {
   await connection();
   const user = await requireHrd();
   const today = todayWib();
+  const rawTanggal = (await searchParams)?.tanggal ?? "";
+  const selected = /^\d{4}-\d{2}-\d{2}$/.test(rawTanggal) ? rawTanggal : today;
+  const isFuture = selected > today;
+  const isSunday = new Date(`${selected}T12:00:00+07:00`).getDay() === 0;
+  const holidays = await getHolidays();
+  const holiday = holidays.find((h) => h.date === selected);
   const employees = await getEmployees(true);
   const todayLogs = await getLogsForDate(today);
   const masukToday = todayLogs.filter((l) => l.kind === "masuk");
   const masukIds = new Set(masukToday.map((l) => l.employeeId));
+  const hadirCount = masukToday.filter((l) => l.dayStatus === "hadir" || l.dayStatus === "terlambat").length;
+  const tanpaKabarCount = masukToday.filter((l) => l.dayStatus === "tanpa_kabar").length;
   const terlambat = masukToday.filter((l) => l.dayStatus === "terlambat").length;
   const belumMasuk = employees.filter((e) => !masukIds.has(e.id));
-  const pendingLeaves = await getLeaves("menunggu");
+  const allLeaves = await getLeaves();
+  const pendingLeaves = allLeaves.filter((l) => l.status === "menunggu");
   const pendingReports = (await getWorkReports()).filter((r) => r.status === "menunggu");
   const tariffs = await getTariffs();
   const balances = await Promise.all(
     employees.map(async (e) => ({ id: e.id, bal: await getLeaveBalance(e.id, new Date().getFullYear()) })),
   );
   const balanceOf = (id: string) => balances.find((b) => b.id === id)?.bal;
+
+  // Daftar Tidak Hadir: karyawan aktif yang pada tanggal terpilih tidak punya
+  // catatan absen masuk DAN tidak punya perizinan yang sudah disetujui.
+  const selectedLogs = selected === today ? todayLogs : await getLogsForDate(selected);
+  const masukSelectedIds = new Set(
+    selectedLogs.filter((l) => l.kind === "masuk").map((l) => l.employeeId),
+  );
+  const covers = (l: { startDate: string; endDate: string }) => l.startDate <= selected && l.endDate >= selected;
+  const approvedIds = new Set(
+    allLeaves.filter((l) => l.status === "disetujui" && covers(l)).map((l) => l.employeeId),
+  );
+  const pendingIds = new Set(
+    allLeaves.filter((l) => l.status === "menunggu" && covers(l)).map((l) => l.employeeId),
+  );
+  const tidakHadir = employees.filter((e) => !masukSelectedIds.has(e.id) && !approvedIds.has(e.id));
 
   return (
     <div className="space-y-6">
@@ -45,7 +112,7 @@ export default async function HrdPage() {
       {!hasDb && <DbNotice />}
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <StatCard tone="blue" label="Hadir Hari Ini" value={masukToday.length} sub={`dari ${employees.length} karyawan aktif`} />
+        <StatCard tone="blue" label="Hadir Hari Ini" value={hadirCount} sub={`dari ${employees.length} karyawan aktif${tanpaKabarCount ? ` • ${tanpaKabarCount} tanpa kabar` : ""}`} />
         <StatCard tone="orange" label="Terlambat" value={terlambat} sub="Melewati jam masuk" />
         <StatCard tone="red" label="Belum Masuk" value={belumMasuk.length} sub="Belum ada absen masuk" />
         <StatCard tone="purple" label="Menunggu Keputusan" value={pendingLeaves.length + pendingReports.length} sub={`${pendingLeaves.length} izin • ${pendingReports.length} laporan kerja`} />
@@ -58,7 +125,11 @@ export default async function HrdPage() {
         ) : (
           <ul className="divide-y divide-slate-200">
             {employees.map((e) => {
-              const m = masukToday.find((l) => l.employeeId === e.id);
+              // Utamakan ketukan masuk sungguhan; catatan Tanpa Kabar hanya penanda manual.
+              const m =
+                masukToday.find((l) => l.employeeId === e.id && l.dayStatus !== "tanpa_kabar") ??
+                masukToday.find((l) => l.employeeId === e.id);
+              const badge = m ? lencanaStatus(m.dayStatus) : null;
               return (
                 <li key={e.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
                   <div>
@@ -70,9 +141,9 @@ export default async function HrdPage() {
                       {m?.isManual ? ` • manual oleh ${m.recordedBy ?? "HRD"}` : ""}
                     </p>
                   </div>
-                  {m ? (
-                    <span className={`rounded-full px-3 py-1 text-xs font-bold ${m.dayStatus === "terlambat" ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"}`}>
-                      {m.dayStatus === "terlambat" ? "Terlambat" : "Hadir"}
+                  {m && badge ? (
+                    <span className={`rounded-full px-3 py-1 text-xs font-bold ${badge.cls}`}>
+                      {badge.label}
                     </span>
                   ) : (
                     <span className="rounded-full bg-rose-50 px-3 py-1 text-xs font-bold text-rose-700">Belum masuk</span>
@@ -81,6 +152,135 @@ export default async function HrdPage() {
               );
             })}
           </ul>
+        )}
+      </Card>
+
+      <Card>
+        <SectionTitle
+          title="Tidak Hadir"
+          sub="Karyawan aktif yang tidak absen masuk dan tidak punya izin yang disetujui pada tanggal yang dipilih. Tentukan langsung dari sini: izin susulan (langsung disetujui atas nama Anda) atau tandai Tanpa Kabar."
+        />
+        <form method="get" className="mb-4 flex flex-wrap items-end gap-2">
+          <div>
+            <label className="mb-1 block text-sm font-semibold text-slate-700" htmlFor="tanggal">
+              Tanggal
+            </label>
+            <input
+              id="tanggal"
+              name="tanggal"
+              type="date"
+              required
+              defaultValue={selected}
+              max={today}
+              className={inputCls}
+            />
+          </div>
+          <button
+            type="submit"
+            className="rounded-xl bg-blue-800 px-4 py-2.5 text-sm font-bold text-white shadow hover:bg-blue-900"
+          >
+            Tampilkan
+          </button>
+        </form>
+        {isFuture ? (
+          <p className="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-800">
+            Tanggal yang dipilih masih di masa depan — pilih hari ini atau tanggal lampau.
+          </p>
+        ) : isSunday ? (
+          <p className="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-800">
+            {labelTanggal(selected)} adalah hari Minggu — bukan hari kerja, jadi tidak ada daftar tidak hadir.
+          </p>
+        ) : holiday ? (
+          <p className="rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-800">
+            {labelTanggal(selected)} adalah hari libur{holiday.description ? ` (${holiday.description})` : ""} —
+            bukan hari kerja, jadi tidak ada daftar tidak hadir.
+          </p>
+        ) : tidakHadir.length === 0 ? (
+          <p className="text-sm text-[#4a5a7d]">
+            Semua karyawan hadir / sudah berizin pada {labelTanggal(selected)}.
+          </p>
+        ) : (
+          <>
+            <p className="mb-3 text-sm font-semibold text-rose-700">
+              {tidakHadir.length} karyawan tidak hadir pada {labelTanggal(selected)}.
+            </p>
+            <ul className="space-y-4">
+              {tidakHadir.map((e) => (
+                <li key={e.id} className="rounded-xl border border-slate-200 p-3">
+                  <p className="text-sm font-semibold">{e.name}</p>
+                  <p className="text-xs text-[#4a5a7d]">
+                    {e.type} • Jam masuk {e.clockInTime} WIB
+                    {pendingIds.has(e.id)
+                      ? " • Ada pengajuan izin yang masih menunggu — putuskan dulu di bagian Perizinan di bawah."
+                      : ""}
+                  </p>
+                  <div className="mt-3 grid gap-4 md:grid-cols-2">
+                    <ActionForm
+                      action={susulanLeaveAction}
+                      submitLabel="Simpan Izin Susulan"
+                      submitClassName="rounded-xl bg-emerald-700 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      <input type="hidden" name="employeeId" value={e.id} />
+                      <input type="hidden" name="date" value={selected} />
+                      <div>
+                        <label
+                          className="mb-1 block text-sm font-semibold text-slate-700"
+                          htmlFor={`susulan-type-${e.id}`}
+                        >
+                          Jenis izin
+                        </label>
+                        <select id={`susulan-type-${e.id}`} name="type" className={inputCls} defaultValue="izin">
+                          {Object.entries(LEAVE_TYPE_LABEL).map(([value, label]) => (
+                            <option key={value} value={value}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label
+                          className="mb-1 block text-sm font-semibold text-slate-700"
+                          htmlFor={`susulan-reason-${e.id}`}
+                        >
+                          Alasan (wajib)
+                        </label>
+                        <input
+                          id={`susulan-reason-${e.id}`}
+                          name="reason"
+                          required
+                          className={inputCls}
+                          placeholder="Contoh: sakit, ada keperluan keluarga"
+                        />
+                      </div>
+                    </ActionForm>
+                    <ActionForm
+                      action={tanpaKabarAction}
+                      submitLabel="Tandai Tanpa Kabar"
+                      submitClassName="rounded-xl bg-rose-700 px-3 py-2 text-xs font-bold text-white hover:bg-rose-800 disabled:opacity-50"
+                    >
+                      <input type="hidden" name="employeeId" value={e.id} />
+                      <input type="hidden" name="date" value={selected} />
+                      <div>
+                        <label
+                          className="mb-1 block text-sm font-semibold text-slate-700"
+                          htmlFor={`tk-reason-${e.id}`}
+                        >
+                          Alasan (wajib)
+                        </label>
+                        <input
+                          id={`tk-reason-${e.id}`}
+                          name="reason"
+                          required
+                          className={inputCls}
+                          placeholder="Contoh: tidak ada kabar sama sekali"
+                        />
+                      </div>
+                    </ActionForm>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </>
         )}
       </Card>
 

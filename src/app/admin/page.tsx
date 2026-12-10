@@ -3,7 +3,7 @@ import { hasDb } from "@/db";
 import { requireAdmin } from "@/lib/session";
 import { getEmployees } from "@/lib/data";
 import { addEmployeeAction, setEmployeePinAction, toggleEmployeeAction } from "@/app/actions";
-import { Card, DbNotice, SectionTitle, inputCls } from "@/components/ui";
+import { Card, DbNotice, SectionTitle, btnSecondary, inputCls } from "@/components/ui";
 import ActionForm from "@/components/ActionForm";
 
 export default async function AdminPage() {
@@ -20,6 +20,16 @@ export default async function AdminPage() {
         </p>
       </section>
       {!hasDb && <DbNotice />}
+
+      <Card>
+        <SectionTitle
+          title="Panel HRD"
+          sub="Daftar Tidak Hadir, persetujuan perizinan, dan pencatatan manual ada di Panel HRD — Admin juga berhak membukanya."
+        />
+        <a href="/hrd" className={btnSecondary}>
+          Buka Panel HRD →
+        </a>
+      </Card>
 
       <Card>
         <SectionTitle title="Tambah karyawan" sub="PIN minimal 4 digit. Radius kosong = memakai radius default aplikasi (150 m)." />

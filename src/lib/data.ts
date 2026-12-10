@@ -165,9 +165,13 @@ export type NextStage =
   | { type: "pulang"; label: string }
   | { type: "selesai"; label: string };
 
-export function nextStageFromLogs(logs: Array<{ kind: string }>): NextStage {
-  const has = (k: string) => logs.some((l) => l.kind === k);
-  const istirahatCount = logs.filter((l) => l.kind === "istirahat").length;
+export function nextStageFromLogs(logs: Array<{ kind: string; dayStatus?: string }>): NextStage {
+  // Catatan "Tanpa Kabar" (ditandai manual oleh HRD/Admin) bukan absen masuk
+  // sungguhan: abaikan saat menentukan tahap — karyawan yang datang belakangan
+  // tetap bisa absen masuk seperti biasa.
+  const real = logs.filter((l) => !(l.kind === "masuk" && l.dayStatus === "tanpa_kabar"));
+  const has = (k: string) => real.some((l) => l.kind === k);
+  const istirahatCount = real.filter((l) => l.kind === "istirahat").length;
   if (!has("masuk")) return { type: "masuk", label: "ABSEN MASUK (IN)" };
   if (has("pulang")) return { type: "selesai", label: "Absensi hari ini selesai" };
   if (istirahatCount === 0) return { type: "istirahat", sub: "B-OUT", label: "ISTIRAHAT KELUAR (B-OUT)" };
@@ -211,7 +215,9 @@ export function weekRecapFromLogs(
       const found = dayLogs.filter((l) => l.kind === k);
       return found[idx] ? timeWib(found[idx].clockTime) : null;
     };
-    const masuk = dayLogs.find((l) => l.kind === "masuk");
+    const masuk =
+      dayLogs.find((l) => l.kind === "masuk" && l.dayStatus !== "tanpa_kabar") ??
+      dayLogs.find((l) => l.kind === "masuk");
     return {
       date: dateStr,
       in: at("masuk"),
