@@ -5,33 +5,34 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { logoutAction } from "@/app/actions";
 import AdminTabs from "@/components/AdminTabs";
+import { MenuIcon, type IconName } from "@/components/icons";
 
 export type ShellUser = { name: string; role: string; type?: string } | null;
 
-type NavItem = { href: string; label: string; icon: string; activePrefixes?: string[] };
+type NavItem = { href: string; label: string; icon: IconName; activePrefixes?: string[] };
 
-/** Navigasi bawah ala aplikasi lama — dibedakan per peran. */
+/** Navigasi bawah ala aplikasi lama — dibedakan per peran, bersimbol SVG. */
 const NAV_KARYAWAN: NavItem[] = [
-  { href: "/absen", label: "Absen", icon: "📸" },
-  { href: "/kerja", label: "Kerja", icon: "🏭" },
-  { href: "/izin", label: "Perizinan", icon: "📝" },
-  { href: "/slip-gaji", label: "Slip Gaji", icon: "💰" },
+  { href: "/absen", label: "Absen", icon: "Camera" },
+  { href: "/kerja", label: "Kerja", icon: "Factory" },
+  { href: "/izin", label: "Perizinan", icon: "FileText" },
+  { href: "/slip-gaji", label: "Slip Gaji", icon: "Wallet" },
 ];
 
 const NAV_ADMIN: NavItem[] = [
   ...NAV_KARYAWAN,
-  { href: "/admin", label: "Panel Admin", icon: "🛡️" },
+  { href: "/admin", label: "Panel Admin", icon: "ShieldCheck" },
   {
     href: "/admin/tarif",
     label: "Master",
-    icon: "⚙️",
+    icon: "Settings",
     activePrefixes: ["/admin/tarif", "/admin/libur", "/admin/pengaturan"],
   },
 ];
 
 const NAV_HRD: NavItem[] = [
-  { href: "/hrd", label: "Panel HRD", icon: "🛡️" },
-  { href: "/master", label: "Master & Aturan", icon: "⚙️" },
+  { href: "/hrd", label: "Panel HRD", icon: "ShieldCheck" },
+  { href: "/master", label: "Master & Aturan", icon: "Settings" },
 ];
 
 const ROLE_LABEL: Record<string, string> = { karyawan: "Karyawan", hrd: "HRD", admin: "Admin" };
@@ -146,13 +147,14 @@ function ShellInner({ children, user }: { children: React.ReactNode; user: Shell
                 key={n.href}
                 href={n.href}
                 prefetch={true}
+                aria-current={active ? "page" : undefined}
                 className={`flex-1 rounded-full px-1 py-2 text-center transition ${
                   active
                     ? "bg-gradient-to-r from-blue-600 to-blue-800 text-white shadow"
                     : "text-blue-200/80 hover:text-white"
                 }`}
               >
-                <span className="block text-base leading-none">{n.icon}</span>
+                <MenuIcon name={n.icon} className="mx-auto block h-5 w-5 shrink-0" />
                 <span className="mt-1 block text-[10px] font-bold leading-none">{n.label}</span>
               </Link>
             );

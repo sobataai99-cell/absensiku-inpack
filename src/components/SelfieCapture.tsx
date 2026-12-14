@@ -4,6 +4,7 @@ import { useActionState, useEffect, useRef, useState } from "react";
 import { clockAction, type ActionResult } from "@/app/actions";
 import { haversineMeters } from "@/lib/geo";
 import { FormMessage } from "@/components/ui";
+import { MenuIcon } from "@/components/icons";
 
 export type PunchStage =
   | { type: "masuk"; label: string }
@@ -291,7 +292,7 @@ export default function SelfieCapture({ userName, nextStage, lastPunchAt, office
         <video ref={videoRef} autoPlay playsInline muted className="aspect-[4/3] w-full object-cover [transform:scaleX(-1)]" />
         {!cameraOn && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-900 px-4 text-center">
-            <span className="text-4xl">📷</span>
+            <MenuIcon name="Camera" className="h-10 w-10 shrink-0 text-slate-300" />
             <p className="text-sm font-semibold text-slate-300">{done ? "Absensi hari ini sudah selesai." : "Kamera sedang disiapkan…"}</p>
           </div>
         )}
@@ -307,8 +308,9 @@ export default function SelfieCapture({ userName, nextStage, lastPunchAt, office
                   : `${gps.lat.toFixed(5)}, ${gps.lng.toFixed(5)} (±${gps.accuracy} m) • ${areaText}`}
             </span>
           </span>
-          <button type="button" onClick={startGpsWatch} aria-label="Perbarui GPS" className="shrink-0 rounded-full bg-white/90 px-3 py-1.5 text-[11px] font-bold text-slate-800 shadow hover:bg-white">
-            ↻ GPS
+          <button type="button" onClick={startGpsWatch} aria-label="Perbarui GPS" className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/90 px-3 py-1.5 text-[11px] font-bold text-slate-800 shadow hover:bg-white">
+            <MenuIcon name="RefreshCw" className="h-3.5 w-3.5 shrink-0" />
+            GPS
           </button>
         </div>
       </div>
@@ -359,15 +361,23 @@ export default function SelfieCapture({ userName, nextStage, lastPunchAt, office
           type="button"
           onClick={handlePunch}
           disabled={done || pending || inCooldown}
-          className={`w-full rounded-2xl px-4 py-4 text-base font-extrabold text-white shadow-lg transition disabled:cursor-not-allowed disabled:opacity-60 ${
+          className={`flex w-full items-center justify-center gap-2 rounded-2xl px-4 py-4 text-base font-extrabold text-white shadow-lg transition disabled:cursor-not-allowed disabled:opacity-60 ${
             done || inCooldown ? "bg-slate-400" : stageTone
           }`}
         >
-          {pending
-            ? "Mengirim Absensi…"
-            : done
-              ? "✓ Absensi hari ini selesai"
-              : `📸 ${nextStage.label}`}
+          {pending ? (
+            "Mengirim Absensi…"
+          ) : done ? (
+            <>
+              <MenuIcon name="Check" className="h-5 w-5 shrink-0" />
+              Absensi hari ini selesai
+            </>
+          ) : (
+            <>
+              <MenuIcon name="Camera" className="h-5 w-5 shrink-0" />
+              {nextStage.label}
+            </>
+          )}
         </button>
         {!done && (
           <p className="mt-2 text-center text-xs text-slate-500">
