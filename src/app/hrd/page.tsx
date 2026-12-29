@@ -1,6 +1,6 @@
 import { connection } from "next/server";
 import { hasDb } from "@/db";
-import { requireHrd } from "@/lib/session";
+import { isAdmin, requireHrd } from "@/lib/session";
 import {
   DAY_STATUS_LABEL,
   LEAVE_TYPE_LABEL,
@@ -10,8 +10,10 @@ import {
   getLeaves,
   getLogsForDate,
   getTariffs,
+  formatRupiah,
   getWorkReports,
   timeWib,
+  workReportFee,
   todayWib,
 } from "@/lib/data";
 import {
@@ -23,6 +25,7 @@ import {
 } from "@/app/actions";
 import { Card, DbNotice, SectionTitle, StatCard, btnSecondary, inputCls } from "@/components/ui";
 import ActionForm from "@/components/ActionForm";
+import CorrectionButtons from "@/components/CorrectionButtons";
 
 /** Label tanggal Indonesia, mis. "Rabu, 10 Desember 2026". */
 function labelTanggal(date: string): string {
@@ -79,7 +82,9 @@ export default async function HrdPage({
   const belumMasuk = employees.filter((e) => !masukIds.has(e.id));
   const allLeaves = await getLeaves();
   const pendingLeaves = allLeaves.filter((l) => l.status === "menunggu");
-  const pendingReports = (await getWorkReports()).filter((r) => r.status === "menunggu");
+  const allReports = await getWorkReports();
+  const pendingReports = allReports.filter((r) => r.status === "menunggu");
+  const recentReports = allReports.filter((r) => r.status !== "dibatalkan").slice(0, 20);
   const tariffs = await getTariffs();
   const balances = await Promise.all(
     employees.map(async (e) => ({ id: e.id, bal: await getLeaveBalance(e.id, new Date().getFullYear()) })),
@@ -136,7 +141,9 @@ export default async function HrdPage({
                     <p className="text-sm font-semibold">{e.name}</p>
                     <p className="text-xs text-[#4a5a7d]">
                       Jam masuk {e.clockInTime} WIB
-                      {m ? ` • masuk ${timeWib(m.clockTime)} WIB` : ""}
+                      {m && (m.dayStatus === "hadir" || m.dayStatus === "terlambat")
+                        ? ` • masuk ${timeWib(m.clockTime)} WIB`
+                        : ""}
                       {m?.photoId ? " • ada foto" : ""}
                       {m?.isManual ? ` • manual oleh ${m.recordedBy ?? "HRD"}` : ""}
                     </p>
@@ -329,7 +336,7 @@ export default async function HrdPage({
               return (
                 <li key={r.id} className="py-3">
                   <p className="text-sm">
-                    <strong>{emp?.name ?? "—"}</strong> — {t?.name ?? "—"}: {r.qty.toLocaleString("id-ID")} {t?.unit ?? ""} • {r.date}
+                    <strong>{emp?.name ?? "—"}</strong> — {r.tariffName ?? t?.name ?? "—"}: {r.qty.toLocaleString("id-ID")} {r.unitSnapshot ?? t?.unit ?? ""} • {r.date} • nilai {formatRupiah(r.qty * workReportFee(r, t))} (tarif snapshot)
                     {r.note ? ` • ${r.note}` : ""}
                   </p>
                   <div className="mt-2 flex gap-2">
@@ -348,6 +355,81 @@ export default async function HrdPage({
           </ul>
         )}
       </Card>
+
+      {isAdmin(user) && (
+        <Card>
+          <SectionTitle
+            title="Koreksi / Batalkan catatan (Admin)"
+            sub="Koreksi mengganti catatan lama di baris yang sama berlog (tidak dobel); Batalkan menandai BATAL dan mengeluarkan dari rekap, history tetap di audit log (Panel Admin → Pengaturan). Catatan tanggal lampau dikoreksi lewat Pencatatan manual di bawah — mengganti baris lama, Admin saja."
+          />
+          <p className="mb-2 text-sm font-bold text-slate-700">Absen hari ini ({today})</p>
+          {todayLogs.length === 0 ? (
+            <p className="text-sm text-[#4a5a7d]">Belum ada catatan absen hari ini.</p>
+          ) : (
+            <ul className="divide-y divide-slate-200">
+              {todayLogs.map((l) => {
+                const emp = employees.find((e) => e.id === l.employeeId);
+                const badge = lencanaStatus(l.dayStatus);
+                return (
+                  <li key={l.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                    <p className="text-sm">
+                      <strong>{emp?.name ?? "—"}</strong> — {l.kind} {timeWib(l.clockTime)} WIB{" "}
+                      <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${badge.cls}`}>{badge.label}</span>
+                      {l.isManual ? ` • manual oleh ${l.recordedBy ?? "HRD"}` : ""}
+                    </p>
+                    <CorrectionButtons
+                      target="absensi"
+                      id={l.id}
+                      title={`${emp?.name ?? ""} ${l.kind} ${l.date}`}
+                      summary={[
+                        `Catatan lama: ${l.date} ${l.kind} ${timeWib(l.clockTime)} WIB status ${badge.label}`,
+                        l.kind === "masuk"
+                          ? "Koreksi status menyamakan ketukan lain hari itu; Batalkan membatalkan seluruh ketukan hari itu. Rekap berubah satu kali."
+                          : "Rekap mengikuti hasil koreksi/pembatalan satu kali.",
+                      ]}
+                      defaultTime={timeWib(l.clockTime)}
+                      defaultStatus={l.dayStatus}
+                    />
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          <p className="mt-4 mb-2 text-sm font-bold text-slate-700">Laporan borongan terakhir</p>
+          {recentReports.length === 0 ? (
+            <p className="text-sm text-[#4a5a7d]">Belum ada laporan borongan.</p>
+          ) : (
+            <ul className="divide-y divide-slate-200">
+              {recentReports.map((r) => {
+                const emp = employees.find((e) => e.id === r.employeeId);
+                const t = tariffs.find((x) => x.id === r.tariffId);
+                const fee = workReportFee(r, t);
+                return (
+                  <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                    <p className="text-sm">
+                      <strong>{emp?.name ?? "—"}</strong> — {r.tariffName ?? t?.name ?? "—"}:{" "}
+                      {r.qty.toLocaleString("id-ID")} {r.unitSnapshot ?? t?.unit ?? ""} • {r.date} •{" "}
+                      {formatRupiah(r.qty * fee)} • {r.status}
+                    </p>
+                    <CorrectionButtons
+                      target="borongan"
+                      id={r.id}
+                      title={`${emp?.name ?? ""} ${r.tariffName ?? t?.name ?? ""} ${r.date}`}
+                      summary={[
+                        `Hasil lama: ${r.qty} ${r.unitSnapshot ?? t?.unit ?? ""} = ${formatRupiah(r.qty * fee)} (tarif snapshot ${formatRupiah(fee)}, qty asal ${r.originalQty ?? r.qty})`,
+                        "Koreksi hanya mengurangi, tidak melebihi qty asal (batas kumulatif). Batalkan mengeluarkan nilai dari hitungan borongan.",
+                      ]}
+                      defaultQty={r.qty}
+                      maxQty={r.qty}
+                      unit={r.unitSnapshot ?? t?.unit ?? "pcs"}
+                    />
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Card>
+      )}
 
       <Card>
         <SectionTitle title="Pencatatan manual" sub="Bila ada karyawan lupa absen atau perlu koreksi. Alasan wajib diisi dan nama pencatat (Anda) tersimpan." />

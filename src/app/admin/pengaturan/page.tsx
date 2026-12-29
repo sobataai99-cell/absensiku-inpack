@@ -1,7 +1,7 @@
 import { connection } from "next/server";
 import { hasDb } from "@/db";
 import { requireAdmin } from "@/lib/session";
-import { getSettingsMap, settingNum } from "@/lib/data";
+import { getAuditLogs, getSettingsMap, settingNum, timeWib } from "@/lib/data";
 import { saveSettingsAction } from "@/app/actions";
 import { Card, DbNotice, SectionTitle, inputCls } from "@/components/ui";
 import ActionForm from "@/components/ActionForm";
@@ -10,6 +10,7 @@ export default async function PengaturanPage() {
   await connection();
   await requireAdmin();
   const cfg = await getSettingsMap();
+  const audit = await getAuditLogs(50);
   return (
     <div className="space-y-6">
       <section>
@@ -55,7 +56,30 @@ export default async function PengaturanPage() {
           <li>Uang makan Rp15.000/hari hadir dan bonus KPI dipakai di modul Payroll (Tahap 3, SuperTimKu).</li>
           <li>Foto selfie wajib untuk absen masuk; GPS diperiksa di server.</li>
           <li>Tidak ada fungsi simulasi GPS di aplikasi ini.</li>
+          <li>Koreksi absen/borongan hanya Admin, mengganti catatan lama berlog (tidak dobel); pembatalan menandai BATAL, bukan menghapus. Izin susulan membalik status Tanpa Kabar di baris yang sama. Nilai borongan memakai snapshot tarif saat laporan dibuat.</li>
         </ul>
+      </Card>
+      <Card>
+        <SectionTitle title="Audit Log" sub="50 catatan terakhir: koreksi, pembatalan, izin susulan, keputusan, perubahan tarif & pengaturan — siapa, kapan, alasan, nilai lama → baru." />
+        {audit.length === 0 ? (
+          <p className="text-sm text-[#4a5a7d]">Belum ada catatan audit.</p>
+        ) : (
+          <ul className="divide-y divide-slate-200">
+            {audit.map((a) => (
+              <li key={a.id} className="py-2">
+                <p className="text-sm">
+                  <strong>{a.action.replaceAll("_", " ")}</strong> • {a.actorName} ({a.actorRole}) •{" "}
+                  {a.createdAt.toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta", day: "numeric", month: "short", year: "numeric" })}{" "}
+                  {timeWib(a.createdAt)} WIB
+                </p>
+                <p className="mt-0.5 text-xs text-[#4a5a7d]">
+                  {a.beforeText} → {a.afterText}
+                  {a.reason ? ` • Alasan: ${a.reason}` : ""}
+                </p>
+              </li>
+            ))}
+          </ul>
+        )}
       </Card>
     </div>
   );

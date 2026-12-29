@@ -27,9 +27,16 @@ export default async function RekapPage() {
     arr.push(l);
     days.set(l.date, arr);
   }
-  const hadir = masuk.filter((l) => l.dayStatus === "hadir").length;
-  const terlambat = masuk.filter((l) => l.dayStatus === "terlambat").length;
-  const lembur = logs.filter((l) => l.kind === "lembur").length;
+  // Satu catatan per karyawan per tanggal: hitung per tanggal (bukan per
+  // baris) supaya koreksi tidak pernah membuat rekap dobel.
+  const statusPerTanggal = new Map<string, string>();
+  for (const l of masuk) {
+    const prev = statusPerTanggal.get(l.date);
+    if (!prev || prev === "tanpa_kabar") statusPerTanggal.set(l.date, l.dayStatus);
+  }
+  const hadir = [...statusPerTanggal.values()].filter((v) => v === "hadir").length;
+  const terlambat = [...statusPerTanggal.values()].filter((v) => v === "terlambat").length;
+  const lembur = new Set(logs.filter((l) => l.kind === "lembur").map((l) => l.date)).size;
 
   return (
     <div className="space-y-6">
@@ -50,7 +57,9 @@ export default async function RekapPage() {
         ) : (
           <ul className="divide-y divide-slate-200">
             {[...days.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([date, items]) => {
-              const m = items.find((i) => i.kind === "masuk");
+              const m =
+                items.find((i) => i.kind === "masuk" && i.dayStatus !== "tanpa_kabar") ??
+                items.find((i) => i.kind === "masuk");
               return (
                 <li key={date} className="py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">

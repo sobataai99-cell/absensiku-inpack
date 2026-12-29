@@ -21,6 +21,7 @@ const EXPECTED_TABLES = [
   "work_reports",
   "holidays",
   "settings",
+  "absensi_audit_logs",
 ];
 
 function splitStatements(sql: string): string[] {
@@ -30,8 +31,14 @@ function splitStatements(sql: string): string[] {
   // yang pertama ikut terbuang (bug yang membuat hanya absensi_sessions terbentuk).
   return sql
     .split("--> statement-breakpoint")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0 && !s.startsWith("--"))
+    .map((s) =>
+      s
+        .split("\n")
+        .filter((line) => !line.trim().startsWith("--"))
+        .join("\n")
+        .trim(),
+    )
+    .filter((s) => s.length > 0)
     .map((s) => (s.endsWith(";") ? s : `${s};`));
 }
 

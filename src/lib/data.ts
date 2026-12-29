@@ -2,6 +2,7 @@ import { and, asc, desc, eq, gte, lte } from "drizzle-orm";
 import { db } from "@/db";
 import {
   attendanceLogs,
+  auditLogs,
   employees,
   holidays,
   leaveRequests,
@@ -81,7 +82,7 @@ export async function getLogsForDate(date: string) {
   return db
     .select()
     .from(attendanceLogs)
-    .where(eq(attendanceLogs.date, date))
+    .where(and(eq(attendanceLogs.date, date), eq(attendanceLogs.isVoid, false)))
     .orderBy(asc(attendanceLogs.clockTime));
 }
 
@@ -95,6 +96,7 @@ export async function getLogsForEmployee(employeeId: string, from: string, to: s
         eq(attendanceLogs.employeeId, employeeId),
         gte(attendanceLogs.date, from),
         lte(attendanceLogs.date, to),
+        eq(attendanceLogs.isVoid, false),
       ),
     )
     .orderBy(desc(attendanceLogs.date), asc(attendanceLogs.clockTime));
@@ -146,6 +148,27 @@ export async function getWorkReports(employeeId?: string) {
     .from(workReports)
     .orderBy(desc(workReports.date), desc(workReports.createdAt));
   return employeeId ? rows.filter((r) => r.employeeId === employeeId) : rows;
+}
+
+export async function getAuditLogs(limit = 50) {
+  if (!db) return [];
+  return db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(limit);
+}
+
+/** Nilai borongan dari SNAPSHOT tarif di laporan (bukan master hari ini).
+ * Laporan lama tanpa snapshot memakai tarif master sebagai cadangan. */
+export function workReportFee(
+  r: { feeSnapshot: number | null },
+  tariff?: { fee: number } | null,
+): number {
+  return r.feeSnapshot ?? tariff?.fee ?? 0;
+}
+
+export function workReportValue(
+  r: { qty: number; feeSnapshot: number | null },
+  tariff?: { fee: number } | null,
+): number {
+  return r.qty * workReportFee(r, tariff);
 }
 
 /** Apakah tanggal ini hari libur (dari tabel holidays)? */
@@ -218,9 +241,12 @@ export function weekRecapFromLogs(
     const masuk =
       dayLogs.find((l) => l.kind === "masuk" && l.dayStatus !== "tanpa_kabar") ??
       dayLogs.find((l) => l.kind === "masuk");
+    const masukNyata = dayLogs.find(
+      (l) => l.kind === "masuk" && (l.dayStatus === "hadir" || l.dayStatus === "terlambat"),
+    );
     return {
       date: dateStr,
-      in: at("masuk"),
+      in: masukNyata ? timeWib(masukNyata.clockTime) : null,
       bOut: at("istirahat", 0),
       bIn: at("istirahat", 1),
       out: at("pulang"),

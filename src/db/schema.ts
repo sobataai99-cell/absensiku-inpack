@@ -84,6 +84,12 @@ export const attendanceLogs = pgTable("attendance_logs", {
   /** nama yang mencatat, bila ini pencatatan manual oleh HRD */
   recordedBy: text("recorded_by"),
   isManual: boolean("is_manual").notNull().default(false),
+  /** Pembatalan (Standar Pembalikan): baris TIDAK dihapus, ditandai batal dan
+   * dikeluarkan dari rekap/tahap absen; jejaknya di absensi_audit_logs. */
+  isVoid: boolean("is_void").notNull().default(false),
+  voidedBy: text("voided_by"),
+  voidedAt: timestamp("voided_at"),
+  voidReason: text("void_reason"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
@@ -129,8 +135,16 @@ export const workReports = pgTable("work_reports", {
   /** produksi | nonproduksi */
   kind: text("kind").notNull().default("produksi"),
   qty: integer("qty").notNull().default(0),
+  /** Snapshot tarif saat laporan dibuat (Standar Pembalikan): mengubah master
+   * tarif hari ini tidak mengubah nilai laporan lama. */
+  tariffCode: text("tariff_code"),
+  tariffName: text("tariff_name"),
+  feeSnapshot: integer("fee_snapshot"),
+  unitSnapshot: text("unit_snapshot"),
+  /** Qty asal sebelum koreksi — batas kumulatif koreksi borongan. */
+  originalQty: integer("original_qty"),
   note: text("note"),
-  /** menunggu | disetujui | ditolak */
+  /** menunggu | disetujui | ditolak | dibatalkan */
   status: text("status").notNull().default("menunggu"),
   decidedBy: text("decided_by"),
   decidedAt: timestamp("decided_at"),
@@ -148,4 +162,29 @@ export const settings = pgTable("settings", {
   key: text("key").primaryKey(),
   value: text("value").notNull().default(""),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+/**
+ * Audit log AbsensiKu (Standar Pembalikan Transaksi): setiap koreksi,
+ * pembatalan, izin susulan, dan perubahan tarif/pengaturan tercatat —
+ * siapa, kapan sampai jam, alasan, nilai lama → baru. Nama tabel diberi
+ * awalan absensi_ karena database Neon dipakai bersama SuperTimKu.
+ */
+export const auditLogs = pgTable("absensi_audit_logs", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  actorId: uuid("actor_id"),
+  actorName: text("actor_name").notNull(),
+  actorRole: text("actor_role").notNull().default(""),
+  /** koreksi_absen | batal_absen | izin_susulan | koreksi_borongan | batal_borongan | dll */
+  action: text("action").notNull(),
+  /** attendance_logs | work_reports | leave_requests | work_tariffs | settings */
+  entity: text("entity").notNull(),
+  entityId: uuid("entity_id"),
+  employeeId: uuid("employee_id"),
+  /** tanggal catatan yang dikoreksi (YYYY-MM-DD), bila relevan */
+  date: text("date"),
+  reason: text("reason").notNull().default(""),
+  beforeText: text("before_text").notNull().default(""),
+  afterText: text("after_text").notNull().default(""),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
 });

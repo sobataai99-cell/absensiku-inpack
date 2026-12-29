@@ -1,11 +1,11 @@
 import { connection } from "next/server";
 import { hasDb } from "@/db";
 import { requireUser } from "@/lib/session";
-import { formatRupiah, getTariffs, getWorkReports } from "@/lib/data";
+import { formatRupiah, getTariffs, getWorkReports, workReportValue } from "@/lib/data";
 import { Card, DbNotice, SectionTitle } from "@/components/ui";
 import WorkReportForm from "@/components/WorkReportForm";
 
-const STATUS_LABEL: Record<string, string> = { menunggu: "Menunggu", disetujui: "Disetujui", ditolak: "Ditolak" };
+const STATUS_LABEL: Record<string, string> = { menunggu: "Menunggu", disetujui: "Disetujui", ditolak: "Ditolak", dibatalkan: "BATAL" };
 
 export default async function KerjaPage() {
   await connection();
@@ -39,15 +39,15 @@ export default async function KerjaPage() {
         ) : (
           <ul className="divide-y divide-slate-200">
             {mine.slice(0, 20).map((r) => {
-              const t = tariffs.find((x) => x.id === r.tariffId);
+              const t = tariffsAll.find((x) => x.id === r.tariffId);
               return (
                 <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
                   <p className="text-sm">
-                    <strong>{t?.name ?? "—"}</strong> — {r.qty.toLocaleString("id-ID")} {t?.unit ?? ""} • {r.date}
-                    {t ? ` • nilai borongan ${formatRupiah(r.qty * t.fee)}` : ""}
+                    <strong>{r.tariffName ?? t?.name ?? "—"}</strong> — {r.qty.toLocaleString("id-ID")} {r.unitSnapshot ?? t?.unit ?? ""} • {r.date}
+                    {` • nilai borongan ${formatRupiah(workReportValue(r, t))} (tarif snapshot)`}
                     {r.note ? ` • ${r.note}` : ""}
                   </p>
-                  <span className={`rounded-full px-3 py-1 text-xs font-bold ${r.status === "disetujui" ? "bg-emerald-50 text-emerald-700" : r.status === "ditolak" ? "bg-rose-50 text-rose-700" : "bg-amber-50 text-amber-700"}`}>
+                  <span className={`rounded-full px-3 py-1 text-xs font-bold ${r.status === "disetujui" ? "bg-emerald-50 text-emerald-700" : r.status === "ditolak" || r.status === "dibatalkan" ? "bg-rose-50 text-rose-700" : "bg-amber-50 text-amber-700"}`}>
                     {STATUS_LABEL[r.status] ?? r.status}
                   </span>
                 </li>
