@@ -654,6 +654,9 @@ export async function leaveAction(_prev: ActionResult, formData: FormData): Prom
   if (!["izin", "sakit", "cuti"].includes(type) || !startDate || !reason) {
     return { ok: false, message: "Lengkapi jenis, tanggal, dan alasan pengajuan." };
   }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate < startDate) {
+    return { ok: false, message: "Tanggal selesai tidak boleh sebelum tanggal mulai." };
+  }
   const days =
     Math.max(
       1,
@@ -947,6 +950,7 @@ export async function workReportAction(_prev: ActionResult, formData: FormData):
   const tariffRows = await db.select().from(workTariffs).where(eq(workTariffs.id, tariffId)).limit(1);
   const tariff = tariffRows[0];
   if (!tariff) return { ok: false, message: "Jenis pekerjaan tidak ditemukan." };
+  if (!tariff.active) return { ok: false, message: `Pekerjaan ${tariff.name} sudah dinonaktifkan Admin. Muat ulang halaman lalu pilih pekerjaan lain.` };
   // Snapshot tarif di laporan: ubah master tarif besok tidak mengubah
   // nilai borongan laporan ini (Standar Pembalikan — snapshot nilai).
   await db.insert(workReports).values({
@@ -1117,21 +1121,51 @@ export async function addEmployeeAction(_prev: ActionResult, formData: FormData)
   if (!name || pin.length < 4) {
     return { ok: false, message: "Isi nama karyawan dan PIN (minimal 4 digit)." };
   }
-  const radiusRaw = String(formData.get("radiusMeters") ?? "").trim();
+  const type = String(formData.get("type") ?? "manufaktur");
+  const role = String(formData.get("role") ?? "karyawan");
+  const salaryMode = String(formData.get("salaryMode") ?? "bulanan");
+  if (!["manufaktur", "kantor"].includes(type) || !["karyawan", "hrd", "admin"].includes(role) || !["bulanan", "harian", "borongan"].includes(salaryMode)) {
+    return { ok: false, message: "Jenis, peran, atau mode gaji tidak dikenal." };
+  }
+  // Angka kosong = 0 (kuota cuti kosong = 12), angka negatif/sampah ditolak —
+  // jangan diam-diam tersimpan 0 padahal Admin mengisi lain.
+  const numField = (key: string, fallback: number): number | null => {
+    const raw = String(formData.get(key) ?? "").trim();
+    if (!raw) return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+  };
+  const baseSalary = numField("baseSalary", 0);
+  const positionAllowance = numField("positionAllowance", 0);
+  const tenureAllowance = numField("tenureAllowance", 0);
+  const monthlyPcsTarget = numField("monthlyPcsTarget", 0);
+  const annualLeaveQuota = numField("annualLeaveQuota", 12);
+  const radiusMeters = numField("radiusMeters", -1);
+  if ([baseSalary, positionAllowance, tenureAllowance, monthlyPcsTarget, annualLeaveQuota, radiusMeters].some((n) => n === null)) {
+    return { ok: false, message: "Gaji/tunjangan/target/radius/kuota harus angka 0 atau lebih." };
+  }
+  // Jam masuk kosong mewarisi Pengaturan default_clock_in (bukan 08:00 mati),
+  // supaya isian Pengaturan benar-benar berefek ke karyawan baru.
+  const clockInRaw = String(formData.get("clockInTime") ?? "").trim();
+  const cfg = await getSettingsMap();
+  const clockInTime = clockInRaw || (/^\d{2}:\d{2}$/.test(cfg.default_clock_in ?? "") ? cfg.default_clock_in : "08:00");
+  if (!/^\d{2}:\d{2}$/.test(clockInTime)) {
+    return { ok: false, message: "Jam masuk harus format HH:MM." };
+  }
   await db.insert(employees).values({
     name,
-    type: String(formData.get("type") ?? "manufaktur"),
-    role: String(formData.get("role") ?? "karyawan"),
-    salaryMode: String(formData.get("salaryMode") ?? "bulanan"),
-    baseSalary: toInt(formData.get("baseSalary"), 0),
-    positionAllowance: toInt(formData.get("positionAllowance"), 0),
-    tenureAllowance: toInt(formData.get("tenureAllowance"), 0),
-    monthlyPcsTarget: toInt(formData.get("monthlyPcsTarget"), 0),
-    clockInTime: String(formData.get("clockInTime") ?? "08:00") || "08:00",
-    radiusMeters: radiusRaw ? toInt(radiusRaw, 0) || null : null,
+    type,
+    role,
+    salaryMode,
+    baseSalary: baseSalary as number,
+    positionAllowance: positionAllowance as number,
+    tenureAllowance: tenureAllowance as number,
+    monthlyPcsTarget: monthlyPcsTarget as number,
+    clockInTime,
+    radiusMeters: radiusMeters === -1 ? null : radiusMeters,
     allowOutsideArea: formData.get("allowOutsideArea") === "on",
     pinHash: hashPin(pin),
-    annualLeaveQuota: toInt(formData.get("annualLeaveQuota"), 12),
+    annualLeaveQuota: annualLeaveQuota as number,
   });
   revalidatePath("/admin");
   return { ok: true, message: `Karyawan ${name} ditambahkan. Beri tahu PIN-nya secara langsung — PIN tidak ditampilkan di sini.` };
@@ -1144,7 +1178,8 @@ export async function setEmployeePinAction(_prev: ActionResult, formData: FormDa
   const id = String(formData.get("id") ?? "");
   const pin = String(formData.get("pin") ?? "");
   if (!id || pin.length < 4) return { ok: false, message: "PIN baru minimal 4 digit." };
-  await db.update(employees).set({ pinHash: hashPin(pin) }).where(eq(employees.id, id));
+  const updated = await db.update(employees).set({ pinHash: hashPin(pin) }).where(eq(employees.id, id)).returning({ id: employees.id });
+  if (updated.length === 0) return { ok: false, message: "Karyawan tidak ditemukan. Muat ulang halaman." };
   revalidatePath("/admin");
   return { ok: true, message: "PIN karyawan diperbarui." };
 }
@@ -1156,7 +1191,8 @@ export async function toggleEmployeeAction(_prev: ActionResult, formData: FormDa
   const id = String(formData.get("id") ?? "");
   const active = formData.get("active") === "true";
   if (id === user.id && !active) return { ok: false, message: "Anda tidak bisa menonaktifkan akun sendiri." };
-  await db.update(employees).set({ active }).where(eq(employees.id, id));
+  const updated = await db.update(employees).set({ active }).where(eq(employees.id, id)).returning({ id: employees.id });
+  if (updated.length === 0) return { ok: false, message: "Karyawan tidak ditemukan. Muat ulang halaman." };
   revalidatePath("/admin");
   return { ok: true, message: active ? "Karyawan diaktifkan." : "Karyawan dinonaktifkan." };
 }
@@ -1180,38 +1216,46 @@ export async function saveTariffAction(_prev: ActionResult, formData: FormData):
     unit: String(formData.get("unit") ?? "pcs") || "pcs",
     active: true,
   };
-  if (id) {
-    const oldRows = await db.select().from(workTariffs).where(eq(workTariffs.id, id)).limit(1);
-    const oldTariff = oldRows[0];
-    await db.update(workTariffs).set(values).where(eq(workTariffs.id, id));
+  if (!["produksi", "nonproduksi"].includes(values.group)) {
+    return { ok: false, message: "Kelompok tarif tidak dikenal." };
+  }
+  // Form "Tambah / ubah tarif" tidak mengirim id: kode yang sudah ada berarti
+  // MENGUBAH tarif itu. Dulu insert onConflictDoNothing membuang isian baru
+  // diam-diam tetapi tetap menjawab "tersimpan" (sukses palsu).
+  const byCode = (await db.select().from(workTariffs).where(eq(workTariffs.code, code)).limit(1))[0];
+  const byId = id ? (await db.select().from(workTariffs).where(eq(workTariffs.id, id)).limit(1))[0] : undefined;
+  if (id && !byId) return { ok: false, message: "Tarif tidak ditemukan. Muat ulang halaman." };
+  if (byCode && byId && byCode.id !== byId.id) {
+    return { ok: false, message: `Kode ${code} sudah dipakai tarif "${byCode.name}". Pakai kode lain.` };
+  }
+  const existing = byId ?? byCode;
+  if (existing) {
+    const updated = await db.update(workTariffs).set(values).where(eq(workTariffs.id, existing.id)).returning({ id: workTariffs.id });
+    if (updated.length === 0) return { ok: false, message: "Tarif tidak ditemukan. Muat ulang halaman." };
     await logAudit(user, {
       action: "ubah_tarif",
       entity: "work_tariffs",
-      entityId: id,
+      entityId: existing.id,
       reason: "Ubah master tarif (laporan lama tetap memakai snapshot tarifnya)",
-      beforeText: oldTariff ? `${oldTariff.name} ${formatRupiah(oldTariff.fee)}/${oldTariff.unit}` : "—",
+      beforeText: `${existing.name} ${formatRupiah(existing.fee)}/${existing.unit}`,
       afterText: `${name} ${formatRupiah(fee)}/${values.unit}`,
     });
-  } else {
-    const inserted = await db
-      .insert(workTariffs)
-      .values(values)
-      .onConflictDoNothing()
-      .returning({ id: workTariffs.id });
-    if (inserted[0]) {
-      await logAudit(user, {
-        action: "tambah_tarif",
-        entity: "work_tariffs",
-        entityId: inserted[0].id,
-        reason: "Tarif baru",
-        beforeText: "—",
-        afterText: `${name} ${formatRupiah(fee)}/${values.unit}`,
-      });
-    }
+    revalidatePath("/admin/tarif");
+    revalidatePath("/kerja");
+    return { ok: true, message: `Tarif ${name} diubah (Rp${fee.toLocaleString("id-ID")}/${values.unit}). Laporan lama tetap memakai snapshot tarifnya.` };
   }
+  const inserted = await db.insert(workTariffs).values(values).returning({ id: workTariffs.id });
+  await logAudit(user, {
+    action: "tambah_tarif",
+    entity: "work_tariffs",
+    entityId: inserted[0].id,
+    reason: "Tarif baru",
+    beforeText: "—",
+    afterText: `${name} ${formatRupiah(fee)}/${values.unit}`,
+  });
   revalidatePath("/admin/tarif");
   revalidatePath("/kerja");
-  return { ok: true, message: `Tarif ${name} tersimpan (Rp${fee.toLocaleString("id-ID")}/${values.unit}).` };
+  return { ok: true, message: `Tarif ${name} ditambahkan (Rp${fee.toLocaleString("id-ID")}/${values.unit}).` };
 }
 
 export async function toggleTariffAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
@@ -1220,7 +1264,8 @@ export async function toggleTariffAction(_prev: ActionResult, formData: FormData
   if (!db) return noDb();
   const id = String(formData.get("id") ?? "");
   const active = formData.get("active") === "true";
-  await db.update(workTariffs).set({ active }).where(eq(workTariffs.id, id));
+  const updated = await db.update(workTariffs).set({ active }).where(eq(workTariffs.id, id)).returning({ id: workTariffs.id });
+  if (updated.length === 0) return { ok: false, message: "Tarif tidak ditemukan. Muat ulang halaman." };
   revalidatePath("/admin/tarif");
   return { ok: true, message: active ? "Tarif diaktifkan." : "Tarif dinonaktifkan." };
 }
@@ -1233,17 +1278,28 @@ export async function addHolidayAction(_prev: ActionResult, formData: FormData):
   if (!db) return noDb();
   const date = String(formData.get("date") ?? "");
   const description = String(formData.get("description") ?? "").trim();
-  if (!date) return { ok: false, message: "Isi tanggal libur." };
-  await db.insert(holidays).values({ date, description }).onConflictDoNothing();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { ok: false, message: "Isi tanggal libur." };
+  // Tanggal yang sudah ada berarti mengubah keterangannya. Dulu
+  // onConflictDoNothing membuang keterangan baru tetapi tetap menjawab
+  // "ditambahkan" (sukses palsu).
+  const existing = (await db.select().from(holidays).where(eq(holidays.date, date)).limit(1))[0];
+  await db
+    .insert(holidays)
+    .values({ date, description })
+    .onConflictDoUpdate({ target: holidays.date, set: { description } });
   revalidatePath("/admin/libur");
-  return { ok: true, message: `Hari libur ${date} ditambahkan.` };
+  return {
+    ok: true,
+    message: existing ? `Keterangan hari libur ${date} diubah.` : `Hari libur ${date} ditambahkan.`,
+  };
 }
 
 export async function deleteHolidayAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
   const user = await getCurrentUser();
   if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengatur hari libur." };
   if (!db) return noDb();
-  await db.delete(holidays).where(eq(holidays.id, String(formData.get("id") ?? "")));
+  const deleted = await db.delete(holidays).where(eq(holidays.id, String(formData.get("id") ?? ""))).returning({ id: holidays.id });
+  if (deleted.length === 0) return { ok: false, message: "Hari libur tidak ditemukan. Muat ulang halaman." };
   revalidatePath("/admin/libur");
   return { ok: true, message: "Hari libur dihapus." };
 }
@@ -1253,6 +1309,29 @@ export async function saveSettingsAction(_prev: ActionResult, formData: FormData
   if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengubah pengaturan." };
   if (!db) return noDb();
   const keys = ["company_name", "office_lat", "office_lng", "default_radius_m", "default_clock_in"];
+  // Validasi dulu, simpan belakangan: koordinat/radius sampah yang tersimpan
+  // membuat pemeriksaan GPS mati (atau menolak semua absen) diam-diam padahal
+  // pesannya "Pengaturan tersimpan".
+  const raw = Object.fromEntries(keys.map((k) => [k, String(formData.get(k) ?? "").trim()]));
+  if (!raw.company_name) return { ok: false, message: "Nama perusahaan tidak boleh kosong." };
+  if (!/^\d{2}:\d{2}$/.test(raw.default_clock_in)) {
+    return { ok: false, message: "Jam masuk default harus format HH:MM." };
+  }
+  const lat = raw.office_lat === "" ? null : Number(raw.office_lat);
+  const lng = raw.office_lng === "" ? null : Number(raw.office_lng);
+  if ((lat === null) !== (lng === null)) {
+    return { ok: false, message: "Latitude dan longitude kantor harus diisi dua-duanya, atau dikosongkan dua-duanya." };
+  }
+  if (lat !== null && (!Number.isFinite(lat) || lat < -90 || lat > 90)) {
+    return { ok: false, message: "Latitude kantor harus angka antara -90 dan 90 (contoh: -7.254422)." };
+  }
+  if (lng !== null && (!Number.isFinite(lng) || lng < -180 || lng > 180)) {
+    return { ok: false, message: "Longitude kantor harus angka antara -180 dan 180 (contoh: 112.761917)." };
+  }
+  const radius = Number(raw.default_radius_m);
+  if (raw.default_radius_m === "" || !Number.isFinite(radius) || radius < 0) {
+    return { ok: false, message: "Radius default harus angka 0 atau lebih (meter)." };
+  }
   const before = await getSettingsMap();
   const changed: string[] = [];
   for (const key of keys) {

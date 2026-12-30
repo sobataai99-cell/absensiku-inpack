@@ -1,7 +1,7 @@
 import { connection } from "next/server";
 import { hasDb } from "@/db";
 import { requireAdmin } from "@/lib/session";
-import { getEmployees } from "@/lib/data";
+import { getEmployees, getSettingsMap } from "@/lib/data";
 import { addEmployeeAction, setEmployeePinAction, toggleEmployeeAction } from "@/app/actions";
 import { Card, DbNotice, SectionTitle, btnSecondary, inputCls } from "@/components/ui";
 import ActionForm from "@/components/ActionForm";
@@ -11,6 +11,8 @@ export default async function AdminPage() {
   await connection();
   const user = await requireAdmin();
   const employees = await getEmployees(false);
+  const cfg = await getSettingsMap();
+  const defaultClockIn = /^\d{2}:\d{2}$/.test(cfg.default_clock_in ?? "") ? cfg.default_clock_in : "08:00";
   return (
     <div className="space-y-6">
       <section>
@@ -85,7 +87,7 @@ export default async function AdminPage() {
             </div>
             <div>
               <label className="mb-1 block text-sm font-semibold text-slate-700" htmlFor="clockInTime">Jam masuk</label>
-              <input id="clockInTime" name="clockInTime" type="time" defaultValue="08:00" className={inputCls} />
+              <input id="clockInTime" name="clockInTime" type="time" defaultValue={defaultClockIn} className={inputCls} />
             </div>
             <div>
               <label className="mb-1 block text-sm font-semibold text-slate-700" htmlFor="radiusMeters">Radius absensi khusus (meter, kosong = default)</label>
@@ -114,8 +116,8 @@ export default async function AdminPage() {
                   <div>
                     <p className="text-sm font-semibold">{e.name} {!e.active && <span className="text-rose-600">(nonaktif)</span>}</p>
                     <p className="text-xs text-[#4a5a7d]">
-                      {e.role === "admin" ? "Admin" : e.role === "hrd" ? "HRD" : "Karyawan"} • {e.type} • Gaji pokok Rp{e.baseSalary.toLocaleString("id-ID")} • Jam masuk {e.clockInTime} WIB
-                      {e.radiusMeters ? ` • Radius ${e.radiusMeters} m` : ""}{e.allowOutsideArea ? " • Boleh di luar area" : ""}
+                      {e.role === "admin" ? "Admin" : e.role === "hrd" ? "HRD" : "Karyawan"} • {e.type} • Mode gaji {e.salaryMode} • Gaji pokok Rp{e.baseSalary.toLocaleString("id-ID")} • Tunjangan jabatan Rp{e.positionAllowance.toLocaleString("id-ID")} • Tunjangan masa kerja Rp{e.tenureAllowance.toLocaleString("id-ID")} • Target {e.monthlyPcsTarget.toLocaleString("id-ID")} pcs/bulan • Kuota cuti {e.annualLeaveQuota} hari • Jam masuk {e.clockInTime} WIB
+                      {e.radiusMeters != null ? ` • Radius ${e.radiusMeters} m` : ""}{e.allowOutsideArea ? " • Boleh di luar area" : ""}
                     </p>
                   </div>
                   <ActionForm

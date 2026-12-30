@@ -32,7 +32,7 @@ export default async function TarifPage() {
       </Card>
 
       <Card>
-        <SectionTitle title="Tambah / ubah tarif" sub="Kode harus unik (contoh: CUP, PAPER_CUP, CUCI_SCREEN)." />
+        <SectionTitle title="Tambah / ubah tarif" sub="Kode baru = tarif baru. Kode yang sudah ada = mengubah tarif itu (contoh kode: CUP, PAPER_CUP, CUCI_SCREEN)." />
         <ActionForm action={saveTariffAction} submitLabel="Simpan Tarif">
           <div className="grid gap-4 sm:grid-cols-2">
             <div>

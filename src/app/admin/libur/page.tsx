@@ -18,7 +18,7 @@ export default async function LiburPage() {
       </section>
       {!hasDb && <DbNotice />}
       <Card>
-        <SectionTitle title="Tambah hari libur" />
+        <SectionTitle title="Tambah / ubah hari libur" sub="Tanggal yang sudah ada = mengubah keterangannya." />
         <ActionForm action={addHolidayAction} submitLabel="Tambah Libur">
           <div className="grid gap-4 sm:grid-cols-2">
             <div>

@@ -30,7 +30,7 @@ export default async function PengaturanPage() {
               <input id="company_name" name="company_name" defaultValue={cfg.company_name ?? "Inpack Solution"} className={inputCls} />
             </div>
             <div>
-              <label className="mb-1 block text-sm font-semibold text-slate-700" htmlFor="default_clock_in">Jam masuk default (bila karyawan belum diatur jamnya)</label>
+              <label className="mb-1 block text-sm font-semibold text-slate-700" htmlFor="default_clock_in">Jam masuk default karyawan baru (form Tambah Karyawan)</label>
               <input id="default_clock_in" name="default_clock_in" type="time" defaultValue={cfg.default_clock_in ?? "08:00"} className={inputCls} />
             </div>
             <div>
