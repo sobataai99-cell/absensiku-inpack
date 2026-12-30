@@ -5,6 +5,7 @@ import { getEmployees } from "@/lib/data";
 import { addEmployeeAction, setEmployeePinAction, toggleEmployeeAction } from "@/app/actions";
 import { Card, DbNotice, SectionTitle, btnSecondary, inputCls } from "@/components/ui";
 import ActionForm from "@/components/ActionForm";
+import PasswordInput from "@/components/PasswordInput";
 
 export default async function AdminPage() {
   await connection();
@@ -41,7 +42,7 @@ export default async function AdminPage() {
             </div>
             <div>
               <label className="mb-1 block text-sm font-semibold text-slate-700" htmlFor="pin">PIN awal</label>
-              <input id="pin" name="pin" type="password" inputMode="numeric" required minLength={4} className={inputCls} placeholder="Minimal 4 digit" />
+              <PasswordInput id="pin" name="pin" secretLabel="PIN" inputMode="numeric" required minLength={4} placeholder="Minimal 4 digit" />
             </div>
             <div>
               <label className="mb-1 block text-sm font-semibold text-slate-700" htmlFor="type">Jenis</label>
@@ -130,7 +131,7 @@ export default async function AdminPage() {
                   <ActionForm action={setEmployeePinAction} submitLabel="Atur Ulang PIN" submitClassName="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
                     <input type="hidden" name="id" value={e.id} />
                     <div className="flex gap-2">
-                      <input name="pin" type="password" inputMode="numeric" required minLength={4} placeholder="PIN baru (min 4 digit)" className={inputCls} />
+                      <div className="w-full"><PasswordInput name="pin" secretLabel="PIN" inputMode="numeric" required minLength={4} placeholder="PIN baru (min 4 digit)" /></div>
                     </div>
                   </ActionForm>
                 </div>

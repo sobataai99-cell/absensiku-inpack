@@ -3,6 +3,7 @@
 import { useActionState } from "react";
 import { loginAction, type ActionResult } from "@/app/actions";
 import { btnPrimary, FormMessage, inputCls } from "@/components/ui";
+import PasswordInput from "@/components/PasswordInput";
 
 export default function LoginForm({ employees }: { employees: { id: string; name: string; role: string }[] }) {
   const [state, formAction, pending] = useActionState<ActionResult, FormData>(loginAction, { ok: false, message: "" });
@@ -20,14 +21,13 @@ export default function LoginForm({ employees }: { employees: { id: string; name
       </div>
       <div>
         <label className="mb-1 block text-sm font-semibold text-slate-700" htmlFor="pin">PIN</label>
-        <input
+        <PasswordInput
           id="pin"
           name="pin"
-          type="password"
+          secretLabel="PIN"
           inputMode="numeric"
           autoComplete="current-password"
           required
-          className={inputCls}
           placeholder="Masukkan PIN Anda"
         />
       </div>
