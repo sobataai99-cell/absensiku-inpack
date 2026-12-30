@@ -12,13 +12,12 @@ import {
   employees,
   holidays,
   leaveRequests,
-  mediaUploads,
   settings,
   workReports,
   workTariffs,
 } from "@/db/schema";
 import { hashPin, randomToken, verifyPin } from "@/lib/auth";
-import { checkGps } from "@/lib/geo";
+import { CLOCK_KINDS, punchAttendance } from "@/lib/attendance";
 import { getCurrentUser, isAdmin, isHrd, SESSION_COOKIE, SESSION_DAYS } from "@/lib/session";
 import {
   DAY_STATUS_LABEL,
@@ -26,12 +25,14 @@ import {
   formatRupiah,
   getEmployeeById,
   getLeaveBalance,
+  getLogsForEmployee,
   getSettingsMap,
   isHoliday,
   nextStageFromLogs,
   settingNum,
   timeWib,
   todayWib,
+  type NextStage,
 } from "@/lib/data";
 
 /** Apakah tanggal ini hari Minggu (dicek tengah hari WIB supaya zona waktu tidak menggeser hari). */
@@ -127,139 +128,271 @@ export async function logoutAction(): Promise<void> {
 
 /* ---------- Absen ---------- */
 
-const CLOCK_KINDS = ["masuk", "istirahat", "pulang", "lembur"] as const;
-
 /**
  * Satu tombol pintar: jenis ketukan DITENTUKAN SERVER dari log hari ini
  * (masuk → istirahat keluar → istirahat masuk → pulang → selesai).
- * Kiriman klien yang tidak sesuai urutan ditolak; ketukan dobel ditolak;
- * antar ketukan ada jeda (cooldown) 1 menit, seperti aplikasi lama.
- * Lembur hanya sesudah pulang (belum dibuka di tombol pintar — Tahap 3).
+ * Inti ketukannya di lib/attendance (punchAttendance) — dipakai juga absen
+ * pinjam HP supaya aturannya persis sama. Lembur hanya sesudah pulang
+ * (belum dibuka di tombol pintar — Tahap 3).
  */
 export async function clockAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
   const user = await getCurrentUser();
   if (!user) return { ok: false, message: "Sesi habis. Silakan masuk lagi." };
   if (!db) return noDb();
-  const kind = String(formData.get("kind") ?? "");
-  if (!(CLOCK_KINDS as readonly string[]).includes(kind)) {
-    return { ok: false, message: "Jenis absen tidak dikenal." };
-  }
   const latRaw = formData.get("lat");
   const lngRaw = formData.get("lng");
-  const lat = latRaw !== null && latRaw !== "" ? Number(latRaw) : null;
-  const lng = lngRaw !== null && lngRaw !== "" ? Number(lngRaw) : null;
-  const photo = String(formData.get("photo") ?? "");
-  const note = String(formData.get("note") ?? "").trim() || null;
-  const date = todayWib();
+  const result = await punchAttendance(user, {
+    kind: String(formData.get("kind") ?? ""),
+    photo: String(formData.get("photo") ?? ""),
+    lat: latRaw !== null && latRaw !== "" ? Number(latRaw) : null,
+    lng: lngRaw !== null && lngRaw !== "" ? Number(lngRaw) : null,
+    note: String(formData.get("note") ?? "").trim() || null,
+  });
+  if (result.ok) {
+    revalidatePath("/");
+    revalidatePath("/absen");
+    revalidatePath("/rekap");
+    revalidatePath("/hrd");
+  }
+  return { ok: result.ok, message: result.message };
+}
 
-  const todayLogs = await db
-    .select()
-    .from(attendanceLogs)
-    .where(
-      and(
-        eq(attendanceLogs.employeeId, user.id),
-        eq(attendanceLogs.date, date),
-        eq(attendanceLogs.isVoid, false),
-      ),
-    );
+/* ---------- Absen Pinjam HP ---------- */
 
-  // Cooldown 1 menit sejak ketukan terakhir (jenis apa pun).
-  const lastClock = todayLogs.reduce<Date | null>(
+/**
+ * Karyawan yang lupa bawa HP absen lewat HP temannya (keputusan Amir
+ * 2026-12-31): tab khusus "Pinjam HP" di HP teman yang sedang masuk,
+ * peminjam memilih namanya + memasukkan PIN-nya sendiri, selfie + GPS
+ * seperti absen biasa, tahap pintar milik PEMINJAM. Catatan ditandai
+ * "via HP [pemilik]" dan masuk antrean Panel HRD untuk dicek manual
+ * (semacam perizinan). TIDAK ada sesi login peminjam yang dibuat di HP
+ * teman — sesi tetap milik pemilik HP.
+ */
+
+export type BorrowStageResult = ActionResult & {
+  borrower?: {
+    id: string;
+    name: string;
+    stage: NextStage;
+    lastPunchAt: string | null;
+    office: { lat: number | null; lng: number | null; radius: number };
+    allowOutsideArea: boolean;
+  };
+};
+
+/** Pemilik HP yang boleh meminjamkan: karyawan/admin yang sedang masuk.
+ * HRD tidak punya absensi pribadi dan tidak memakai tab ini. */
+function borrowOwnerGuard(user: { role: string } | null): string | null {
+  if (!user) return "Sesi habis. Silakan masuk lagi.";
+  if (user.role === "hrd") return "Tab Pinjam HP untuk karyawan/admin. HRD mengecek antreannya di Panel HRD.";
+  return null;
+}
+
+/** Verifikasi peminjam: karyawan aktif, bukan pemilik HP itu sendiri,
+ * bukan HRD, dan PIN-nya sendiri cocok. Pesan gagal tidak membocorkan
+ * mana yang salah (nama atau PIN). */
+async function verifyBorrower(
+  ownerId: string,
+  borrowerId: string,
+  pin: string,
+): Promise<{ borrower: NonNullable<Awaited<ReturnType<typeof getEmployeeById>>> } | { error: string }> {
+  if (!borrowerId || !pin) return { error: "Pilih nama dan masukkan PIN." };
+  if (borrowerId === ownerId) {
+    return { error: "Ini HP Anda sendiri — absen seperti biasa di tab Absen." };
+  }
+  const borrower = await getEmployeeById(borrowerId);
+  if (!borrower || !borrower.active || borrower.role === "hrd" || !verifyPin(pin, borrower.pinHash)) {
+    return { error: "Nama atau PIN salah. Coba lagi." };
+  }
+  return { borrower };
+}
+
+/**
+ * Langkah 1 pinjam HP: pilih nama + PIN peminjam → server memverifikasi PIN
+ * dan mengembalikan tahap absen berikutnya MILIK PEMINJAM (untuk tombol
+ * pintar), waktu ketukan terakhirnya (jeda 1 menit), dan radius kantor
+ * menurut aturan peminjam. Belum ada catatan yang tersimpan di langkah ini.
+ */
+export async function borrowedStageAction(
+  _prev: BorrowStageResult,
+  formData: FormData,
+): Promise<BorrowStageResult> {
+  const user = await getCurrentUser();
+  const guard = borrowOwnerGuard(user);
+  if (guard || !user) return { ok: false, message: guard ?? "Sesi habis. Silakan masuk lagi." };
+  if (!db) return noDb();
+  const checked = await verifyBorrower(
+    user.id,
+    String(formData.get("borrowerId") ?? ""),
+    String(formData.get("pin") ?? ""),
+  );
+  if ("error" in checked) return { ok: false, message: checked.error };
+  const borrower = checked.borrower;
+  const today = todayWib();
+  const [logs, cfg] = await Promise.all([
+    getLogsForEmployee(borrower.id, today, today),
+    getSettingsMap(),
+  ]);
+  const officeLatRaw = cfg.office_lat ? Number(cfg.office_lat) : NaN;
+  const officeLngRaw = cfg.office_lng ? Number(cfg.office_lng) : NaN;
+  const lastPunch = logs.reduce<Date | null>(
     (acc, l) => (!acc || l.clockTime > acc ? l.clockTime : acc),
     null,
   );
-  if (lastClock && Date.now() - lastClock.getTime() < 60_000) {
-    return { ok: false, message: "Absensi baru saja tercatat, coba lagi sebentar lagi." };
-  }
-
-  // Tahap berikutnya ditentukan server — tolak bila tidak sesuai urutan.
-  const stage = nextStageFromLogs(todayLogs);
-  if (kind === "lembur") {
-    const hasPulang = todayLogs.some((l) => l.kind === "pulang");
-    const hasLembur = todayLogs.some((l) => l.kind === "lembur");
-    if (!hasPulang) return { ok: false, message: "Lembur hanya bisa dicatat sesudah absen pulang." };
-    if (hasLembur) return { ok: false, message: "Lembur hari ini sudah tercatat." };
-  } else if (stage.type === "selesai") {
-    return { ok: false, message: "Absensi hari ini selesai. Anda sudah absen pulang." };
-  } else if (kind !== stage.type) {
-    return { ok: false, message: "Tahapan absen tidak sesuai urutan. Muat ulang halaman lalu coba lagi." };
-  }
-
-  // Foto selfie WAJIB untuk tiap ketukan tombol pintar (masuk/istirahat/pulang).
-  if ((kind === "masuk" || kind === "istirahat" || kind === "pulang") && !photo) {
-    return { ok: false, message: "Foto selfie wajib sebelum absen. Pastikan kamera aktif lalu tekan tombol absen." };
-  }
-  let photoId: string | null = null;
-  if (photo) {
-    const m = photo.match(/^data:(image\/[a-z]+);base64,(.+)$/);
-    if (!m || m[2].length > 700000) {
-      return { ok: false, message: "Foto tidak valid atau terlalu besar (maks ~500 KB). Coba lagi." };
-    }
-    const inserted = await db
-      .insert(mediaUploads)
-      .values({ kind: "selfie", mime: m[1], dataBase64: m[2] })
-      .returning({ id: mediaUploads.id });
-    photoId = inserted[0]?.id ?? null;
-  }
-
-  // GPS diperiksa DI SERVER terhadap lokasi kantor di settings.
-  const cfg = await getSettingsMap();
-  const officeLat = cfg.office_lat ? Number(cfg.office_lat) : null;
-  const officeLng = cfg.office_lng ? Number(cfg.office_lng) : null;
-  const radius = user.radiusMeters ?? settingNum(cfg, "default_radius_m", 150);
-  const verdict = checkGps(
-    Number.isFinite(lat) ? lat : null,
-    Number.isFinite(lng) ? lng : null,
-    Number.isFinite(officeLat) ? officeLat : null,
-    Number.isFinite(officeLng) ? officeLng : null,
-    radius,
-    user.allowOutsideArea,
-  );
-  if (!verdict.ok) return { ok: false, message: verdict.reason };
-
-  // Status hari: terlambat bila absen masuk melewati jam masuk karyawan.
-  let dayStatus = "hadir";
-  if (kind === "masuk") {
-    const now = timeWib();
-    if (now > user.clockInTime) dayStatus = "terlambat";
-  } else {
-    // Status hari mengikuti ketukan masuk — utamakan masuk sungguhan, bukan catatan Tanpa Kabar.
-    const masuk =
-      todayLogs.find((l) => l.kind === "masuk" && l.dayStatus !== "tanpa_kabar") ??
-      todayLogs.find((l) => l.kind === "masuk");
-    if (masuk) dayStatus = masuk.dayStatus;
-  }
-
-  await db.insert(attendanceLogs).values({
-    employeeId: user.id,
-    date,
-    kind,
-    clockTime: new Date(),
-    latitude: lat != null && Number.isFinite(lat) ? String(lat) : null,
-    longitude: lng != null && Number.isFinite(lng) ? String(lng) : null,
-    distanceMeters: verdict.distanceMeters,
-    gpsStatus: verdict.status,
-    photoId,
-    dayStatus,
-    note,
-  });
-  revalidatePath("/");
-  revalidatePath("/absen");
-  revalidatePath("/rekap");
-  revalidatePath("/hrd");
-  const label =
-    kind === "istirahat"
-      ? stage.type === "istirahat" && stage.sub === "B-IN"
-        ? "Istirahat masuk"
-        : "Istirahat keluar"
-      : { masuk: "Absen masuk", pulang: "Absen pulang", lembur: "Lembur" }[kind] ?? kind;
   return {
     ok: true,
-    message:
-      `${label} tercatat pukul ${timeWib()} WIB` +
-      (dayStatus === "terlambat" ? " — status: Terlambat." : " — status: Hadir.") +
-      (verdict.status === "diizinkan_luar_area" ? " (Di luar area — diizinkan.)" : "") +
-      (verdict.status === "tanpa_gps" ? " (Lokasi kantor belum diatur / GPS tidak terbaca.)" : ""),
+    message: `PIN ${borrower.name} cocok. Silakan selfie lalu tekan tombol absennya.`,
+    borrower: {
+      id: borrower.id,
+      name: borrower.name,
+      stage: nextStageFromLogs(logs),
+      lastPunchAt: lastPunch ? lastPunch.toISOString() : null,
+      office: {
+        lat: Number.isFinite(officeLatRaw) ? officeLatRaw : null,
+        lng: Number.isFinite(officeLngRaw) ? officeLngRaw : null,
+        radius: borrower.radiusMeters ?? settingNum(cfg, "default_radius_m", 150),
+      },
+      allowOutsideArea: borrower.allowOutsideArea,
+    },
+  };
+}
+
+/**
+ * Langkah 2 pinjam HP: ketukan absen peminjam lewat HP teman. PIN
+ * diverifikasi ulang di server, lalu inti ketukan yang sama dengan absen
+ * biasa (tahap server, selfie wajib, GPS radius, jeda 1 menit per
+ * peminjam). Catatan tersimpan atas nama peminjam, ditandai via HP pemilik
+ * sesi + status "menunggu" cek HRD. Sesi login tidak berubah.
+ */
+export async function borrowedClockAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  const guard = borrowOwnerGuard(user);
+  if (guard || !user) return { ok: false, message: guard ?? "Sesi habis. Silakan masuk lagi." };
+  if (!db) return noDb();
+  const checked = await verifyBorrower(
+    user.id,
+    String(formData.get("borrowerId") ?? ""),
+    String(formData.get("pin") ?? ""),
+  );
+  if ("error" in checked) return { ok: false, message: checked.error };
+  const borrower = checked.borrower;
+  const latRaw = formData.get("lat");
+  const lngRaw = formData.get("lng");
+  const result = await punchAttendance(borrower, {
+    kind: String(formData.get("kind") ?? ""),
+    photo: String(formData.get("photo") ?? ""),
+    lat: latRaw !== null && latRaw !== "" ? Number(latRaw) : null,
+    lng: lngRaw !== null && lngRaw !== "" ? Number(lngRaw) : null,
+    via: { ownerId: user.id, ownerName: user.name },
+  });
+  if (result.ok) {
+    await logAudit(user, {
+      action: "absen_pinjam_hp",
+      entity: "attendance_logs",
+      entityId: result.logId ?? null,
+      employeeId: borrower.id,
+      date: todayWib(),
+      reason: `Absen pinjam HP: ${borrower.name} absen lewat HP ${user.name} (nama + PIN peminjam), menunggu cek HRD`,
+      beforeText: "— (belum ada catatan)",
+      afterText: `${borrower.name} ${todayWib()} ${result.kind ?? ""} ${timeWib()} WIB via HP ${user.name} — menunggu cek HRD`,
+    });
+    revalidatePath("/pinjam-hp");
+    revalidatePath("/hrd");
+    revalidatePath("/rekap");
+    revalidatePath("/absen");
+  }
+  return { ok: result.ok, message: result.message };
+}
+
+/**
+ * Keputusan cek HRD/Admin atas absen pinjam HP (antrean semacam perizinan).
+ * Disetujui → catatan sah seperti absensi biasa, tanda via HP tetap
+ * kelihatan. Ditolak → mengikuti Standar Pembalikan: baris ditandai BATAL
+ * (is_void, bukan dihapus), keluar dari hitungan hadir/rekap, dan karyawan
+ * muncul lagi di Daftar Tidak Hadir tanggal itu. Anti dobel keputusan:
+ * hanya catatan berstatus "menunggu" yang bisa diputuskan, satu kali.
+ */
+export async function decideBorrowedAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh memutuskan." };
+  if (!db) return noDb();
+  const id = String(formData.get("id") ?? "");
+  const decision = String(formData.get("decision") ?? "");
+  const reason = String(formData.get("reason") ?? "").trim();
+  if (!["disetujui", "ditolak"].includes(decision)) return { ok: false, message: "Keputusan tidak dikenal." };
+  const rows = await db.select().from(attendanceLogs).where(eq(attendanceLogs.id, id)).limit(1);
+  const log = rows[0];
+  if (!log || !log.borrowStatus) return { ok: false, message: "Catatan pinjam HP tidak ditemukan." };
+  if (log.borrowStatus !== "menunggu" || log.isVoid) {
+    return { ok: false, message: `Catatan ini sudah ${log.borrowStatus} (anti dobel keputusan).` };
+  }
+  const emp = await getEmployeeById(log.employeeId);
+  const now = new Date();
+  if (decision === "disetujui") {
+    const updated = await db
+      .update(attendanceLogs)
+      .set({ borrowStatus: "disetujui", borrowDecidedBy: user.name, borrowDecidedAt: now })
+      .where(
+        and(
+          eq(attendanceLogs.id, id),
+          eq(attendanceLogs.borrowStatus, "menunggu"),
+          eq(attendanceLogs.isVoid, false),
+        ),
+      )
+      .returning({ id: attendanceLogs.id });
+    if (updated.length === 0) return { ok: false, message: "Catatan baru saja diputuskan. Muat ulang halaman." };
+    await logAudit(user, {
+      action: "setujui_pinjam_hp",
+      entity: "attendance_logs",
+      entityId: id,
+      employeeId: log.employeeId,
+      date: log.date,
+      reason: reason || "Absen pinjam HP disetujui setelah cek manual HRD (foto + GPS)",
+      beforeText: `${emp?.name ?? ""} ${logText(log)} via HP ${log.viaName ?? "—"} menunggu cek HRD`,
+      afterText: `${emp?.name ?? ""} ${logText(log)} via HP ${log.viaName ?? "—"} disetujui — sah seperti absensi biasa`,
+    });
+    revalidatePath("/hrd");
+    revalidatePath("/rekap");
+    revalidatePath("/absen");
+    return { ok: true, message: `Absen pinjam HP ${emp?.name ?? ""} (${log.kind} ${log.date}) disetujui — sah seperti absensi biasa.` };
+  }
+  const voidReason = reason || "Absen pinjam HP ditolak HRD setelah cek manual";
+  const updated = await db
+    .update(attendanceLogs)
+    .set({
+      borrowStatus: "ditolak",
+      borrowDecidedBy: user.name,
+      borrowDecidedAt: now,
+      isVoid: true,
+      voidedBy: user.name,
+      voidedAt: now,
+      voidReason,
+    })
+    .where(
+      and(
+        eq(attendanceLogs.id, id),
+        eq(attendanceLogs.borrowStatus, "menunggu"),
+        eq(attendanceLogs.isVoid, false),
+      ),
+    )
+    .returning({ id: attendanceLogs.id });
+  if (updated.length === 0) return { ok: false, message: "Catatan baru saja diputuskan. Muat ulang halaman." };
+  await logAudit(user, {
+    action: "tolak_pinjam_hp",
+    entity: "attendance_logs",
+    entityId: id,
+    employeeId: log.employeeId,
+    date: log.date,
+    reason: voidReason,
+    beforeText: `${emp?.name ?? ""} ${logText(log)} via HP ${log.viaName ?? "—"} menunggu cek HRD`,
+    afterText: "DITOLAK — catatan ditandai BATAL, tidak dihitung hadir, baris asal tetap tersimpan",
+  });
+  revalidatePath("/hrd");
+  revalidatePath("/rekap");
+  revalidatePath("/absen");
+  return {
+    ok: true,
+    message: `Absen pinjam HP ${emp?.name ?? ""} (${log.kind} ${log.date}) ditolak — tidak dihitung hadir dan muncul lagi di Daftar Tidak Hadir.`,
   };
 }
 

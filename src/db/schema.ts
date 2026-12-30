@@ -84,6 +84,18 @@ export const attendanceLogs = pgTable("attendance_logs", {
   /** nama yang mencatat, bila ini pencatatan manual oleh HRD */
   recordedBy: text("recorded_by"),
   isManual: boolean("is_manual").notNull().default(false),
+  /** Absen Pinjam HP (31 Des 2026): karyawan lupa bawa HP, absen lewat HP
+   * teman dengan nama + PIN-nya sendiri. via_employee_id = pemilik HP
+   * (sesi yang sedang masuk), via_name = snapshot namanya supaya tetap
+   * terbaca walau karyawan itu nonaktif. null = absen HP sendiri. */
+  viaEmployeeId: uuid("via_employee_id").references(() => employees.id),
+  viaName: text("via_name"),
+  /** Status cek HRD untuk absen pinjam HP: menunggu | disetujui | ditolak.
+   * null = bukan absen pinjam HP. Ditolak = baris ditandai BATAL (is_void)
+   * mengikuti Standar Pembalikan, bukan dihapus. */
+  borrowStatus: text("borrow_status"),
+  borrowDecidedBy: text("borrow_decided_by"),
+  borrowDecidedAt: timestamp("borrow_decided_at"),
   /** Pembatalan (Standar Pembalikan): baris TIDAK dihapus, ditandai batal dan
    * dikeluarkan dari rekap/tahap absen; jejaknya di absensi_audit_logs. */
   isVoid: boolean("is_void").notNull().default(false),

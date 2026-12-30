@@ -4,6 +4,8 @@ import { isAdmin, requireHrd } from "@/lib/session";
 import {
   DAY_STATUS_LABEL,
   LEAVE_TYPE_LABEL,
+  borrowedNote,
+  getBorrowedPending,
   getEmployees,
   getHolidays,
   getLeaveBalance,
@@ -17,6 +19,7 @@ import {
   todayWib,
 } from "@/lib/data";
 import {
+  decideBorrowedAction,
   decideLeaveAction,
   decideWorkReportAction,
   manualAttendanceAction,
@@ -84,6 +87,7 @@ export default async function HrdPage({
   const pendingLeaves = allLeaves.filter((l) => l.status === "menunggu");
   const allReports = await getWorkReports();
   const pendingReports = allReports.filter((r) => r.status === "menunggu");
+  const pendingBorrowed = await getBorrowedPending();
   const recentReports = allReports.filter((r) => r.status !== "dibatalkan").slice(0, 20);
   const tariffs = await getTariffs();
   const balances = await Promise.all(
@@ -111,7 +115,7 @@ export default async function HrdPage({
       <section>
         <h1 className="text-2xl font-bold tracking-tight text-[#0a0f38]">Panel HRD</h1>
         <p className="mt-1 text-sm text-[#4a5a7d]">
-          {user.name} • Rekap harian {today}, perizinan yang menunggu, dan pencatatan manual.
+          {user.name} • Rekap harian {today}, perizinan & absen pinjam HP yang menunggu dicek, dan pencatatan manual.
         </p>
       </section>
       {!hasDb && <DbNotice />}
@@ -120,7 +124,7 @@ export default async function HrdPage({
         <StatCard tone="blue" label="Hadir Hari Ini" value={hadirCount} sub={`dari ${employees.length} karyawan aktif${tanpaKabarCount ? ` • ${tanpaKabarCount} tanpa kabar` : ""}`} />
         <StatCard tone="orange" label="Terlambat" value={terlambat} sub="Melewati jam masuk" />
         <StatCard tone="red" label="Belum Masuk" value={belumMasuk.length} sub="Belum ada absen masuk" />
-        <StatCard tone="purple" label="Menunggu Keputusan" value={pendingLeaves.length + pendingReports.length} sub={`${pendingLeaves.length} izin • ${pendingReports.length} laporan kerja`} />
+        <StatCard tone="purple" label="Menunggu Keputusan" value={pendingLeaves.length + pendingReports.length + pendingBorrowed.length} sub={`${pendingLeaves.length} izin • ${pendingReports.length} laporan kerja • ${pendingBorrowed.length} pinjam HP`} />
       </div>
 
       <Card>
@@ -146,6 +150,7 @@ export default async function HrdPage({
                         : ""}
                       {m?.photoId ? " • ada foto" : ""}
                       {m?.isManual ? ` • manual oleh ${m.recordedBy ?? "HRD"}` : ""}
+                      {m && borrowedNote(m) ? ` • ${borrowedNote(m)}` : ""}
                     </p>
                   </div>
                   {m && badge ? (
@@ -325,6 +330,60 @@ export default async function HrdPage({
       </Card>
 
       <Card>
+        <SectionTitle
+          title="Absen Pinjam HP — menunggu cek"
+          sub="Karyawan yang lupa bawa HP dan absen lewat HP teman (nama + PIN peminjam). Cek foto selfie + GPS-nya secara manual, lalu setujui atau tolak. Selama menunggu, catatan tetap dihitung untuk tahap berikutnya; ditolak = tidak dihitung hadir."
+        />
+        {pendingBorrowed.length === 0 ? (
+          <p className="text-sm text-[#4a5a7d]">Tidak ada absen pinjam HP yang menunggu dicek.</p>
+        ) : (
+          <ul className="divide-y divide-slate-200">
+            {pendingBorrowed.map(({ log: l, borrowerName }) => (
+              <li key={l.id} className="py-3">
+                <p className="text-sm">
+                  <strong>{borrowerName}</strong> —{" "}
+                  {l.kind === "masuk" ? "Masuk" : l.kind === "istirahat" ? "Istirahat" : l.kind === "pulang" ? "Pulang" : l.kind}{" "}
+                  {labelTanggal(l.date)}, {timeWib(l.clockTime)} WIB • via HP <strong>{l.viaName ?? "—"}</strong>
+                </p>
+                <p className="mt-1 text-sm text-[#4a5a7d]">
+                  Status hari: {DAY_STATUS_LABEL[l.dayStatus] ?? l.dayStatus}
+                  {l.gpsStatus === "dalam_radius" ? ` • GPS dalam radius (${l.distanceMeters ?? "?"} m dari kantor)` : ""}
+                  {l.gpsStatus === "diizinkan_luar_area" ? ` • GPS di luar area, diizinkan (${l.distanceMeters ?? "?"} m dari kantor)` : ""}
+                  {l.gpsStatus === "tanpa_gps" ? " • Tanpa GPS" : ""}
+                  {l.photoId ? (
+                    <>
+                      {" • "}
+                      <a href={`/api/photo/${l.photoId}`} target="_blank" rel="noreferrer" className="font-bold text-blue-800 underline">
+                        Lihat foto selfie
+                      </a>
+                    </>
+                  ) : (
+                    " • tanpa foto"
+                  )}
+                </p>
+                <div className="mt-2 flex flex-wrap items-end gap-2">
+                  <ActionForm action={decideBorrowedAction} submitLabel="Setujui" submitClassName="rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">
+                    <input type="hidden" name="id" value={l.id} />
+                    <input type="hidden" name="decision" value="disetujui" />
+                  </ActionForm>
+                  <ActionForm action={decideBorrowedAction} submitLabel="Tolak" submitClassName="rounded-xl bg-rose-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-800 disabled:opacity-50">
+                    <input type="hidden" name="id" value={l.id} />
+                    <input type="hidden" name="decision" value="ditolak" />
+                    <input
+                      name="reason"
+                      className={`${inputCls} max-w-[260px]`}
+                      placeholder="Alasan tolak (boleh kosong)"
+                      aria-label={`Alasan menolak absen pinjam HP ${borrowerName}`}
+                    />
+                  </ActionForm>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      <Card>
         <SectionTitle title="Laporan kerja menunggu verifikasi" sub="Hasil pcs / nonproduksi yang dilaporkan karyawan hari-hari ini." />
         {pendingReports.length === 0 ? (
           <p className="text-sm text-[#4a5a7d]">Tidak ada laporan kerja yang menunggu.</p>
@@ -376,6 +435,7 @@ export default async function HrdPage({
                       <strong>{emp?.name ?? "—"}</strong> — {l.kind} {timeWib(l.clockTime)} WIB{" "}
                       <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${badge.cls}`}>{badge.label}</span>
                       {l.isManual ? ` • manual oleh ${l.recordedBy ?? "HRD"}` : ""}
+                      {borrowedNote(l) ? ` • ${borrowedNote(l)}` : ""}
                     </p>
                     <CorrectionButtons
                       target="absensi"

@@ -44,6 +44,21 @@ export const LEAVE_TYPE_LABEL: Record<string, string> = {
   cuti: "Cuti",
 };
 
+/** Status cek HRD untuk absen pinjam HP. */
+export const BORROW_STATUS_LABEL: Record<string, string> = {
+  menunggu: "Menunggu cek HRD",
+  disetujui: "Disetujui HRD",
+  ditolak: "Ditolak HRD",
+};
+
+/** Keterangan penanda absen pinjam HP untuk riwayat/rekap, mis.
+ * "via HP Budi — menunggu cek HRD". Kosong bila absen HP sendiri. */
+export function borrowedNote(l: { viaName?: string | null; borrowStatus?: string | null }): string {
+  if (!l.viaName) return "";
+  const status = l.borrowStatus ? (BORROW_STATUS_LABEL[l.borrowStatus] ?? l.borrowStatus) : "";
+  return `via HP ${l.viaName}${status ? ` — ${status.toLowerCase()}` : ""}`;
+}
+
 export async function getSettingsMap(): Promise<Record<string, string>> {
   if (!db) return {};
   const rows = await db.select().from(settings);
@@ -100,6 +115,19 @@ export async function getLogsForEmployee(employeeId: string, from: string, to: s
       ),
     )
     .orderBy(desc(attendanceLogs.date), asc(attendanceLogs.clockTime));
+}
+
+/** Antrean absen pinjam HP yang menunggu dicek HRD secara manual —
+ * semacam antrean perizinan. Nama peminjam dari master karyawan, nama
+ * pemilik HP dari snapshot di catatan (via_name). Terlama di atas. */
+export async function getBorrowedPending() {
+  if (!db) return [];
+  return db
+    .select({ log: attendanceLogs, borrowerName: employees.name })
+    .from(attendanceLogs)
+    .innerJoin(employees, eq(attendanceLogs.employeeId, employees.id))
+    .where(and(eq(attendanceLogs.borrowStatus, "menunggu"), eq(attendanceLogs.isVoid, false)))
+    .orderBy(asc(attendanceLogs.clockTime));
 }
 
 export async function getLeaves(status?: string) {
@@ -219,11 +247,21 @@ export type WeekDay = {
   bIn: string | null;
   out: string | null;
   status: string;
+  /** Penanda pinjam HP pada ketukan masuk hari itu (nama pemilik HP + status cek), bila ada. */
+  viaName: string | null;
+  borrowStatus: string | null;
 };
 
 /** Murni (tanpa DB): susun rekap mingguan dari baris log + daftar tanggal. */
 export function weekRecapFromLogs(
-  logs: Array<{ date: string; kind: string; clockTime: Date; dayStatus: string }>,
+  logs: Array<{
+    date: string;
+    kind: string;
+    clockTime: Date;
+    dayStatus: string;
+    viaName?: string | null;
+    borrowStatus?: string | null;
+  }>,
   dates: string[],
 ): WeekDay[] {
   const byDate = new Map<string, typeof logs>();
@@ -251,6 +289,8 @@ export function weekRecapFromLogs(
       bIn: at("istirahat", 1),
       out: at("pulang"),
       status: masuk ? (DAY_STATUS_LABEL[masuk.dayStatus] ?? masuk.dayStatus) : "—",
+      viaName: masukNyata?.viaName ?? null,
+      borrowStatus: masukNyata?.borrowStatus ?? null,
     };
   });
 }

@@ -22,6 +22,13 @@ type Props = {
   /** Koordinat kantor (null bila belum diatur admin) + radius meter. */
   office: { lat: number | null; lng: number | null; radius: number };
   allowOutsideArea: boolean;
+  /** Server action tujuan tombol pintar. Default absen HP sendiri
+   * (clockAction); tab Pinjam HP mengisi borrowedClockAction. */
+  action?: (prev: ActionResult, formData: FormData) => Promise<ActionResult>;
+  /** Field tersembunyi tambahan yang ikut terkirim (pinjam HP: borrowerId + pin). */
+  hiddenFields?: Record<string, string>;
+  /** Dipanggil sekali sesudah ketukan berhasil (pinjam HP: layar dibersihkan). */
+  onSuccess?: (message: string) => void;
 };
 
 const STAGE_STYLE: Record<string, string> = {
@@ -45,8 +52,17 @@ function gpsErrorText(code: number): string {
  * (maks 640px, JPEG 0,72, watermark nama | tanggal-jam | GPS).
  * Tanpa tombol "Ambil Foto" terpisah.
  */
-export default function SelfieCapture({ userName, nextStage, lastPunchAt, office, allowOutsideArea }: Props) {
-  const [state, formAction, pending] = useActionState<ActionResult, FormData>(clockAction, { ok: false, message: "" });
+export default function SelfieCapture({
+  userName,
+  nextStage,
+  lastPunchAt,
+  office,
+  allowOutsideArea,
+  action,
+  hiddenFields,
+  onSuccess,
+}: Props) {
+  const [state, formAction, pending] = useActionState<ActionResult, FormData>(action ?? clockAction, { ok: false, message: "" });
   const [now, setNow] = useState(() => new Date());
   const [cameraOn, setCameraOn] = useState(false);
   const [cameraError, setCameraError] = useState("");
@@ -66,6 +82,15 @@ export default function SelfieCapture({ userName, nextStage, lastPunchAt, office
   const lngRef = useRef<HTMLInputElement>(null);
 
   const done = nextStage.type === "selesai";
+
+  /* Beri tahu induk sekali saat ketukan berhasil (pinjam HP membersihkan layar). */
+  const successSentRef = useRef(false);
+  useEffect(() => {
+    if (state.ok && state.message && !successSentRef.current) {
+      successSentRef.current = true;
+      onSuccess?.(state.message);
+    }
+  }, [state, onSuccess]);
 
   /* Jam live (detik berjalan, zona Asia/Jakarta). */
   useEffect(() => {
@@ -354,6 +379,10 @@ export default function SelfieCapture({ userName, nextStage, lastPunchAt, office
           </p>
         )}
         <input type="hidden" name="kind" value={nextStage.type === "selesai" ? "masuk" : nextStage.type} />
+        {hiddenFields &&
+          Object.entries(hiddenFields).map(([name, value]) => (
+            <input key={name} type="hidden" name={name} value={value} />
+          ))}
         <input ref={photoRef} type="hidden" name="photo" defaultValue="" />
         <input ref={latRef} type="hidden" name="lat" defaultValue="" />
         <input ref={lngRef} type="hidden" name="lng" defaultValue="" />

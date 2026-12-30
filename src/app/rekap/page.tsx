@@ -1,7 +1,7 @@
 import { connection } from "next/server";
 import { hasDb } from "@/db";
 import { requireUser } from "@/lib/session";
-import { DAY_STATUS_LABEL, getLogsForEmployee, timeWib, todayWib } from "@/lib/data";
+import { DAY_STATUS_LABEL, borrowedNote, getLogsForEmployee, timeWib, todayWib } from "@/lib/data";
 import { Card, DbNotice, SectionTitle, StatCard } from "@/components/ui";
 
 function monthRange(d: Date): { from: string; to: string; label: string } {
@@ -69,7 +69,12 @@ export default async function RekapPage() {
                     </span>
                   </div>
                   <p className="mt-1 text-sm text-[#4a5a7d]">
-                    {items.map((i) => `${i.kind}: ${timeWib(i.clockTime)} WIB`).join(" • ")}
+                    {items
+                      .map(
+                        (i) =>
+                          `${i.kind}: ${timeWib(i.clockTime)} WIB${borrowedNote(i) ? ` (${borrowedNote(i)})` : ""}`,
+                      )
+                      .join(" • ")}
                   </p>
                 </li>
               );

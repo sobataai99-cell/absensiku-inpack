@@ -6,12 +6,13 @@ import type { ReactNode } from "react";
  * AbsensiKu, jadi dipakai SVG inline gaya Lucide (viewBox 24, stroke 2,
  * round caps/joins), set yang sama dengan aplikasi Rancang Alur lain.
  *
- * Pemetaan navigasi bawah: Absen=Camera, Kerja=Factory,
- * Perizinan=FileText, Slip Gaji=Wallet, Panel Admin/HRD=ShieldCheck,
- * Master/Master & Aturan=Settings.
+ * Pemetaan navigasi bawah: Absen=Camera, Pinjam HP=Smartphone,
+ * Kerja=Factory, Perizinan=FileText, Slip Gaji=Wallet,
+ * Panel Admin/HRD=ShieldCheck, Master/Master & Aturan=Settings.
  */
 export type IconName =
   | "Camera"
+  | "Smartphone"
   | "Factory"
   | "FileText"
   | "Wallet"
@@ -28,6 +29,12 @@ const ICON_PATHS: Record<IconName, ReactNode> = {
     <>
       <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
       <circle cx="12" cy="13" r="3" />
+    </>
+  ),
+  Smartphone: (
+    <>
+      <rect width="14" height="20" x="5" y="2" rx="2" ry="2" />
+      <path d="M12 18h.01" />
     </>
   ),
   Factory: (

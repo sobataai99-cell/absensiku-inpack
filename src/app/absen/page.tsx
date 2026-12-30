@@ -3,6 +3,7 @@ import { connection } from "next/server";
 import { hasDb } from "@/db";
 import { requireUser } from "@/lib/session";
 import {
+  borrowedNote,
   getLogsForEmployee,
   getNextStage,
   getSettingsMap,
@@ -96,6 +97,7 @@ export default async function AbsenPage() {
                       {l.gpsStatus === "diizinkan_luar_area" ? ` • Di luar area, diizinkan (${l.distanceMeters ?? "?"} m)` : ""}
                       {l.gpsStatus === "tanpa_gps" ? " • Tanpa GPS" : ""}
                       {l.isManual ? ` • Manual oleh ${l.recordedBy ?? "HRD"}` : ""}
+                      {borrowedNote(l) ? ` • ${borrowedNote(l)}` : ""}
                     </p>
                     {l.photoId && (
                       <a href={`/api/photo/${l.photoId}`} target="_blank" rel="noreferrer" className="text-xs font-bold text-blue-800 underline">
@@ -138,6 +140,11 @@ export default async function AbsenPage() {
                     <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${d.status === "Terlambat" ? "bg-amber-100 text-amber-800" : d.status === "—" ? "bg-slate-100 text-slate-500" : "bg-emerald-100 text-emerald-800"}`}>
                       {d.status}
                     </span>
+                    {d.viaName && (
+                      <span className="mt-1 block text-[11px] font-semibold text-amber-700">
+                        {borrowedNote(d)}
+                      </span>
+                    )}
                   </td>
                 </tr>
               ))}

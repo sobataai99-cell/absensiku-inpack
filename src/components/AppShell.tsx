@@ -14,6 +14,9 @@ type NavItem = { href: string; label: string; icon: IconName; activePrefixes?: s
 /** Navigasi bawah ala aplikasi lama — dibedakan per peran, bersimbol SVG. */
 const NAV_KARYAWAN: NavItem[] = [
   { href: "/absen", label: "Absen", icon: "Camera" },
+  // Tab khusus absen lewat HP teman untuk yang lupa bawa HP (31 Des 2026).
+  // Admin ikut dapat tab ini lewat NAV_ADMIN; HRD tidak (antreannya di Panel HRD).
+  { href: "/pinjam-hp", label: "Pinjam HP", icon: "Smartphone" },
   { href: "/kerja", label: "Kerja", icon: "Factory" },
   { href: "/izin", label: "Perizinan", icon: "FileText" },
   { href: "/slip-gaji", label: "Slip Gaji", icon: "Wallet" },
@@ -148,14 +151,15 @@ function ShellInner({ children, user }: { children: React.ReactNode; user: Shell
                 href={n.href}
                 prefetch={true}
                 aria-current={active ? "page" : undefined}
-                className={`flex-1 rounded-full px-1 py-2 text-center transition ${
+                className={`flex-1 rounded-full px-0.5 py-2 text-center transition ${
                   active
                     ? "bg-gradient-to-r from-blue-600 to-blue-800 text-white shadow"
                     : "text-blue-200/80 hover:text-white"
                 }`}
               >
                 <MenuIcon name={n.icon} className="mx-auto block h-5 w-5 shrink-0" />
-                <span className="mt-1 block text-[10px] font-bold leading-none">{n.label}</span>
+                {/* leading-tight: label dua kata (Pinjam HP, Panel Admin) membungkus rapi di HP sempit */}
+                <span className="mt-1 block text-[10px] font-bold leading-tight">{n.label}</span>
               </Link>
             );
           })}

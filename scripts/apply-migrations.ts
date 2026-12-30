@@ -88,7 +88,36 @@ async function main() {
   if (absent.length > 0) {
     throw new Error(`VERIFIKASI GAGAL — tabel belum ada: ${absent.join(", ")}`);
   }
-  console.log("Migrasi OK: semua tabel AbsensiKu ada di database.");
+
+  // Verifikasi kolom hasil migrasi tambahan (pembalikan + pinjam HP) —
+  // kode baru membaca kolom ini, jadi pastikan benar-benar terbentuk.
+  const EXPECTED_COLUMNS: Record<string, string[]> = {
+    attendance_logs: [
+      "is_void",
+      "voided_by",
+      "voided_at",
+      "void_reason",
+      "via_employee_id",
+      "via_name",
+      "borrow_status",
+      "borrow_decided_by",
+      "borrow_decided_at",
+    ],
+    work_reports: ["tariff_code", "tariff_name", "fee_snapshot", "unit_snapshot", "original_qty"],
+  };
+  for (const [table, columns] of Object.entries(EXPECTED_COLUMNS)) {
+    const colRows = (await sql.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 AND column_name = ANY($2)`,
+      [table, columns],
+    )) as { column_name: string }[];
+    const foundCols = new Set(colRows.map((r) => r.column_name));
+    const absentCols = columns.filter((c) => !foundCols.has(c));
+    console.log(`Kolom ${table} ditemukan (${foundCols.size}/${columns.length}): ${[...foundCols].sort().join(", ")}`);
+    if (absentCols.length > 0) {
+      throw new Error(`VERIFIKASI GAGAL — kolom ${table} belum ada: ${absentCols.join(", ")}`);
+    }
+  }
+  console.log("Migrasi OK: semua tabel + kolom AbsensiKu ada di database.");
 }
 
 main().catch((e) => {
