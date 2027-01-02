@@ -13,13 +13,16 @@ import {
   todayWib,
 } from "@/lib/data";
 import { Card, DbNotice, SectionTitle } from "@/components/ui";
-import SelfieCapture from "@/components/SelfieCapture";
+import SelfieCapture, { type PunchStage } from "@/components/SelfieCapture";
+import { formatMenit, getObligations, leaveTypeName } from "@/lib/leave";
 
 const CHIP_KIND_LABEL: Record<string, string> = {
   masuk: "Masuk",
   istirahat: "Istirahat",
   pulang: "Pulang",
   lembur: "Lembur",
+  ganti_jam_masuk: "Mulai Ganti Jam",
+  ganti_jam_pulang: "Selesai Ganti Jam",
 };
 
 export default async function AbsenPage() {
@@ -29,12 +32,24 @@ export default async function AbsenPage() {
   // Tiga query independen dijalankan PARALEL (bukan berurutan): log hari ini,
   // rekap 7 hari (satu query rentang), dan pengaturan. Tahap berikutnya
   // dihitung dari `logs` yang sudah diambil — tidak query ulang.
-  const [logs, week, cfg] = await Promise.all([
+  const [logs, week, cfg, obligations] = await Promise.all([
     getLogsForEmployee(user.id, today, today),
     getWeekRecap(user.id),
     getSettingsMap(),
+    getObligations(user.id),
   ]);
-  const next = await getNextStage(user.id, today, logs);
+  const baseNext = await getNextStage(user.id, today, logs);
+  // Sesudah pulang, tombol pintar mengikuti kewajiban (aturan lama):
+  // sesi ganti jam berjalan wajib ditutup; lalu Izin Lembur ACC hari ini;
+  // lalu cicilan hutang ganti jam. Pinjam HP tetap tahap biasa.
+  const sudahLembur = logs.some((l) => l.kind === "lembur");
+  const next: PunchStage = obligations.openSession
+    ? { type: "ganti_jam_pulang", label: "SELESAI GANTI JAM" }
+    : baseNext.type === "selesai" && obligations.todayLembur && !sudahLembur
+      ? { type: "lembur", label: "MULAI LEMBUR" }
+      : baseNext.type === "selesai" && obligations.gantiJam.length > 0
+        ? { type: "ganti_jam_masuk", label: `MULAI GANTI JAM (sisa ${formatMenit(obligations.hutangJamMenit)})` }
+        : baseNext;
   const officeLatRaw = cfg.office_lat ? Number(cfg.office_lat) : NaN;
   const officeLngRaw = cfg.office_lng ? Number(cfg.office_lng) : NaN;
   const office = {
@@ -111,6 +126,37 @@ export default async function AbsenPage() {
           )}
         </div>
       </Card>
+
+      {(obligations.gantiJam.length > 0 || obligations.gantiHari.length > 0 || obligations.todayLembur || obligations.openSession) && (
+        <Card>
+          <SectionTitle title="Kewajiban & Lembur Hari Ini" sub="Hutang jam dicicil sesudah pulang; lembur hanya bila Izin Lembur disetujui HRD." />
+          <ul className="space-y-1 text-sm text-[#4a5a7d]">
+            {obligations.openSession && (
+              <li>
+                Sesi ganti jam berjalan sejak {timeWib(obligations.openSession.inTime)} WIB — tekan
+                tombol Selesai Ganti Jam bila sudah cukup.
+              </li>
+            )}
+            {obligations.gantiJam.map((g) => (
+              <li key={g.id}>
+                Hutang jam {leaveTypeName(g)} {g.startDate}: sisa <strong>{formatMenit(g.remainingMinutes)}</strong>{" "}
+                (tercicil {formatMenit(g.realizedMinutes)}/{formatMenit(g.targetMinutes)})
+              </li>
+            ))}
+            {obligations.gantiHari.map((g) => (
+              <li key={g.id}>
+                Hutang hari {leaveTypeName(g)} izin {g.startDate}: wajib masuk pengganti <strong>{g.endDate}</strong>
+                {g.endDate === today ? " (hari ini)" : ""}
+              </li>
+            ))}
+            {obligations.todayLembur && (
+              <li>
+                Izin Lembur disetujui hari ini{sudahLembur ? " — lembur sudah tercatat" : " — tombol Lembur aktif sesudah pulang"}.
+              </li>
+            )}
+          </ul>
+        </Card>
+      )}
 
       <Card>
         <SectionTitle title="Riwayat 7 Hari Terakhir" sub="IN, istirahat keluar/masuk, pulang, dan status tiap hari." />

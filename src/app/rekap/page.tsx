@@ -1,8 +1,9 @@
 import { connection } from "next/server";
 import { hasDb } from "@/db";
 import { requireUser } from "@/lib/session";
-import { DAY_STATUS_LABEL, borrowedNote, getLogsForEmployee, timeWib, todayWib } from "@/lib/data";
-import { Card, DbNotice, SectionTitle, StatCard } from "@/components/ui";
+import { DAY_STATUS_LABEL, borrowedNote, getLeavesForEmployee, getLogsForEmployee, timeWib } from "@/lib/data";
+import { formatMenit, getObligations, leaveTypeName } from "@/lib/leave";
+import { btnSecondary, Card, DbNotice, SectionTitle, StatCard } from "@/components/ui";
 
 function monthRange(d: Date): { from: string; to: string; label: string } {
   const y = d.getFullYear();
@@ -19,7 +20,12 @@ export default async function RekapPage() {
   const user = await requireUser();
   const now = new Date();
   const { from, to, label } = monthRange(now);
-  const logs = await getLogsForEmployee(user.id, from, to);
+  const [logs, leaves, obligations] = await Promise.all([
+    getLogsForEmployee(user.id, from, to),
+    getLeavesForEmployee(user.id),
+    getObligations(user.id),
+  ]);
+  const leavesMonth = leaves.filter((l) => l.startDate >= from && l.startDate <= to);
   const masuk = logs.filter((l) => l.kind === "masuk");
   const days = new Map<string, (typeof logs)[number][]>();
   for (const l of logs) {
@@ -40,9 +46,12 @@ export default async function RekapPage() {
 
   return (
     <div className="space-y-6">
-      <section>
-        <h1 className="text-2xl font-bold tracking-tight text-[#0a0f38]">Rekap Saya — {label}</h1>
-        <p className="mt-1 text-sm text-[#4a5a7d]">Hanya rekap absensi Anda sendiri yang tampil di sini.</p>
+      <section className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-[#0a0f38]">Rekap Saya — {label}</h1>
+          <p className="mt-1 text-sm text-[#4a5a7d]">Hanya rekap absensi Anda sendiri yang tampil di sini.</p>
+        </div>
+        <a href="/izin" className={btnSecondary}>Perizinan &amp; Kuota →</a>
       </section>
       {!hasDb && <DbNotice />}
       <div className="grid gap-4 sm:grid-cols-3">
@@ -79,6 +88,23 @@ export default async function RekapPage() {
                 </li>
               );
             })}
+          </ul>
+        )}
+      </Card>
+      <Card>
+        <SectionTitle title="Perizinan bulan ini" sub={`Hutang jam ${formatMenit(obligations.hutangJamMenit)} • hutang hari ${obligations.gantiHari.length}.`} />
+        {leavesMonth.length === 0 ? (
+          <p className="text-sm text-[#4a5a7d]">Tidak ada perizinan bulan ini.</p>
+        ) : (
+          <ul className="divide-y divide-slate-200">
+            {leavesMonth.map((l) => (
+              <li key={l.id} className="py-2 text-sm">
+                <strong>{leaveTypeName(l)}</strong> {l.startDate}
+                {l.endDate !== l.startDate ? ` s/d ${l.endDate}` : ""} •{" "}
+                {l.targetMinutes > 0 ? formatMenit(l.targetMinutes) : `${l.days} hari`} • {l.status}
+                {l.isLateSubmission ? ` • TELAT AJU poin ${l.latePoints}` : ""}
+              </li>
+            ))}
           </ul>
         )}
       </Card>

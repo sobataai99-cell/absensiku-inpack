@@ -3,8 +3,8 @@ import { hasDb } from "@/db";
 import { isAdmin, requireHrd } from "@/lib/session";
 import {
   DAY_STATUS_LABEL,
-  LEAVE_TYPE_LABEL,
   borrowedNote,
+  getAllLeaves,
   getBorrowedPending,
   getEmployees,
   getHolidays,
@@ -19,13 +19,30 @@ import {
   todayWib,
 } from "@/lib/data";
 import {
+  OBLIGATION_LABEL,
+  PROOF_LABEL,
+  formatMenit,
+  getLeaveTypes,
+  getObligations,
+  getOpeningBalances,
+  leaveTypeName,
+  scanHariBolong,
+} from "@/lib/leave";
+import {
+  cancelLeaveAction,
+  completeObligationAction,
   decideBorrowedAction,
   decideLeaveAction,
   decideWorkReportAction,
+  editLeaveAction,
   manualAttendanceAction,
+  masukNormalAction,
+  saveOpeningBalanceAction,
   susulanLeaveAction,
   tanpaKabarAction,
 } from "@/app/actions";
+import { ProofUploadForm } from "@/components/LeaveForm";
+import HelpTip from "@/components/HelpTip";
 import { Card, DbNotice, SectionTitle, StatCard, btnSecondary, inputCls } from "@/components/ui";
 import ActionForm from "@/components/ActionForm";
 import CorrectionButtons from "@/components/CorrectionButtons";
@@ -94,6 +111,16 @@ export default async function HrdPage({
     employees.map(async (e) => ({ id: e.id, bal: await getLeaveBalance(e.id, new Date().getFullYear()) })),
   );
   const balanceOf = (id: string) => balances.find((b) => b.id === id)?.bal;
+  const leaveTypes = await getLeaveTypes(true);
+  const obligationsList = await Promise.all(
+    employees.map(async (e) => ({ employee: e, obligations: await getObligations(e.id) })),
+  );
+  const hutangList = obligationsList.filter(
+    (x) => x.obligations.hutangJamMenit > 0 || x.obligations.gantiHari.length > 0,
+  );
+  const hariBolong = await scanHariBolong(selected.slice(0, 7));
+  const openingBalances = await getOpeningBalances();
+  const recentLeaves = (await getAllLeaves()).slice(0, 20);
 
   // Daftar Tidak Hadir: karyawan aktif yang pada tanggal terpilih tidak punya
   // catatan absen masuk DAN tidak punya perizinan yang sudah disetujui.
@@ -241,10 +268,10 @@ export default async function HrdPage({
                         >
                           Jenis izin
                         </label>
-                        <select id={`susulan-type-${e.id}`} name="type" className={inputCls} defaultValue="izin">
-                          {Object.entries(LEAVE_TYPE_LABEL).map(([value, label]) => (
-                            <option key={value} value={value}>
-                              {label}
+                        <select id={`susulan-type-${e.id}`} name="leaveTypeId" className={inputCls} defaultValue={leaveTypes[0]?.id}>
+                          {leaveTypes.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.name}
                             </option>
                           ))}
                         </select>
@@ -263,6 +290,28 @@ export default async function HrdPage({
                           className={inputCls}
                           placeholder="Contoh: sakit, ada keperluan keluarga"
                         />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="mb-1 block text-sm font-semibold text-slate-700">
+                            Selesai / pengganti
+                          </label>
+                          <input name="endDate" type="date" defaultValue={selected} className={inputCls} />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-sm font-semibold text-slate-700">
+                            Menit (ganti/kurang jam)
+                          </label>
+                          <input name="targetMinutes" type="number" min={0} defaultValue={0} className={inputCls} />
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-3 text-xs font-semibold text-slate-700">
+                        <label className="flex items-center gap-1.5">
+                          <input type="checkbox" name="isLate" className="h-4 w-4" /> Telat perizinan (berpoin)
+                        </label>
+                        <label className="flex items-center gap-1.5">
+                          <input type="checkbox" name="markCompleted" className="h-4 w-4" /> Kewajiban langsung selesai
+                        </label>
                       </div>
                     </ActionForm>
                     <ActionForm
@@ -289,6 +338,23 @@ export default async function HrdPage({
                       </div>
                     </ActionForm>
                   </div>
+                  <div className="mt-3">
+                    <ActionForm
+                      action={masukNormalAction}
+                      submitLabel="Masuk Normal (lupa absen 08:00–17:00)"
+                      submitClassName="rounded-xl bg-blue-800 px-3 py-2 text-xs font-bold text-white hover:bg-blue-900 disabled:opacity-50"
+                    >
+                      <input type="hidden" name="employeeId" value={e.id} />
+                      <input type="hidden" name="date" value={selected} />
+                      <input
+                        name="reason"
+                        required
+                        className={inputCls}
+                        placeholder="Alasan Masuk Normal (wajib), contoh: lupa absen, HP mati"
+                        aria-label={`Alasan Masuk Normal ${e.name}`}
+                      />
+                    </ActionForm>
+                  </div>
                 </li>
               ))}
             </ul>
@@ -308,10 +374,30 @@ export default async function HrdPage({
               return (
                 <li key={l.id} className="py-3">
                   <p className="text-sm">
-                    <strong>{emp?.name ?? "—"}</strong> — {LEAVE_TYPE_LABEL[l.type] ?? l.type} {l.days} hari ({l.startDate} s/d {l.endDate})
-                    {l.type === "cuti" && bal ? ` • sisa cuti ${bal.remaining} hari` : ""}
+                    <strong>{emp?.name ?? "—"}</strong> — {leaveTypeName(l)}{" "}
+                    {l.targetMinutes > 0 ? formatMenit(l.targetMinutes) : `${l.days} hari`} ({l.startDate}
+                    {l.endDate !== l.startDate ? ` s/d ${l.endDate}` : ""})
+                    {l.type === "CUTI" && bal ? ` • sisa cuti ${bal.remaining} hari` : ""}
                   </p>
                   <p className="mt-1 text-sm text-[#4a5a7d]">Alasan: {l.reason}</p>
+                  <p className="mt-1 flex flex-wrap gap-1 text-xs">
+                    {l.isLateSubmission && (
+                      <span className="rounded-full bg-rose-100 px-2 py-0.5 font-bold text-rose-700">
+                        TELAT AJU • poin {l.latePoints}
+                      </span>
+                    )}
+                    {l.proofStatus !== "tidak_wajib" && (
+                      <span className={`rounded-full px-2 py-0.5 font-bold ${l.proofStatus === "sudah_upload" ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-800"}`}>
+                        {PROOF_LABEL[l.proofStatus] ?? l.proofStatus}
+                      </span>
+                    )}
+                    {l.proofId && (
+                      <a href={`/api/photo/${l.proofId}`} target="_blank" rel="noreferrer" className="font-bold text-blue-800 underline">
+                        Lihat bukti
+                      </a>
+                    )}
+                  </p>
+                  {l.proofStatus === "belum_upload" && <ProofUploadForm leaveId={l.id} />}
                   <div className="mt-2 flex gap-2">
                     <ActionForm action={decideLeaveAction} submitLabel="Setujui" submitClassName="rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">
                       <input type="hidden" name="id" value={l.id} />
@@ -379,6 +465,192 @@ export default async function HrdPage({
                 </div>
               </li>
             ))}
+          </ul>
+        )}
+      </Card>
+
+      <Card>
+        <SectionTitle
+          title="Hari bolong bulan ini"
+          sub="Pindai hari kerja lampau tanpa absen masuk dan tanpa perizinan — tentukan izin susulan/Masuk Normal lewat daftar Tidak Hadir tanggalnya."
+        />
+        {hariBolong.length === 0 ? (
+          <p className="text-sm text-[#4a5a7d]">Tidak ada hari bolong bulan {selected.slice(0, 7)}.</p>
+        ) : (
+          <ul className="divide-y divide-slate-200">
+            {hariBolong.slice(0, 30).map((h) => (
+              <li key={`${h.employee.id}-${h.date}`} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <p className="text-sm">
+                  <strong>{h.employee.name}</strong> — {labelTanggal(h.date)}
+                </p>
+                <a href={`/hrd?tanggal=${h.date}`} className="text-xs font-bold text-blue-800 underline">
+                  Tentukan di daftar Tidak Hadir →
+                </a>
+              </li>
+            ))}
+          </ul>
+        )}
+        {hariBolong.length > 30 && (
+          <p className="mt-2 text-xs text-slate-500">Menampilkan 30 dari {hariBolong.length} hari bolong.</p>
+        )}
+      </Card>
+
+      <Card>
+        <SectionTitle
+          title="Hutang administrasi (ganti jam / ganti hari)"
+          sub="Posisi hutang per karyawan. Tandai selesai manual bila sudah diganti di luar sistem — berlog."
+        />
+        {hutangList.length === 0 ? (
+          <p className="text-sm text-[#4a5a7d]">Tidak ada hutang jam/hari aktif.</p>
+        ) : (
+          <ul className="space-y-3">
+            {hutangList.map(({ employee: e, obligations: ob }) => (
+              <li key={e.id} className="rounded-xl border border-slate-200 p-3">
+                <p className="text-sm font-semibold">
+                  {e.name} — hutang jam {formatMenit(ob.hutangJamMenit)} • hutang hari {ob.gantiHari.length}
+                </p>
+                <ul className="mt-2 space-y-2">
+                  {ob.gantiJam.map((g) => (
+                    <li key={g.id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                      <span>
+                        {leaveTypeName(g)} {g.startDate}: sisa <strong>{formatMenit(g.remainingMinutes)}</strong>{" "}
+                        (tercicil {formatMenit(g.realizedMinutes)}/{formatMenit(g.targetMinutes)})
+                      </span>
+                      <ActionForm action={completeObligationAction} submitLabel="Tandai Selesai" submitClassName="rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">
+                        <input type="hidden" name="id" value={g.id} />
+                        <input name="reason" className={`${inputCls} max-w-[220px]`} placeholder="Alasan (boleh kosong)" aria-label="Alasan tandai selesai" />
+                      </ActionForm>
+                    </li>
+                  ))}
+                  {ob.gantiHari.map((g) => (
+                    <li key={g.id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                      <span>
+                        {leaveTypeName(g)} izin {g.startDate}: pengganti <strong>{g.endDate}</strong>
+                      </span>
+                      <ActionForm action={completeObligationAction} submitLabel="Tandai Selesai" submitClassName="rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50">
+                        <input type="hidden" name="id" value={g.id} />
+                        <input name="reason" className={`${inputCls} max-w-[220px]`} placeholder="Alasan (boleh kosong)" aria-label="Alasan tandai selesai" />
+                      </ActionForm>
+                    </li>
+                  ))}
+                </ul>
+                {ob.sessions.length > 0 && (
+                  <p className="mt-2 text-xs text-[#4a5a7d]">
+                    Log cicilan terakhir:{" "}
+                    {ob.sessions
+                      .slice(0, 3)
+                      .map((x) => `${x.date} ${x.status === "closed" ? formatMenit(x.realizedMinutes) : x.status}`)
+                      .join(" • ")}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="mt-4 border-t border-slate-200 pt-4">
+          <p className="mb-2 text-sm font-bold text-slate-700">
+            Saldo awal migrasi{" "}
+            <HelpTip title="Saldo awal migrasi">
+              Sisa dari aplikasi lama per karyawan: cuti sudah terpakai tahun ini, sisa hutang jam
+              (menit), sisa hutang hari. Tercatat berlog; memasukkan ulang mengganti saldo
+              sebelumnya, tidak dobel.
+            </HelpTip>
+          </p>
+          <ActionForm action={saveOpeningBalanceAction} submitLabel="Simpan Saldo Awal">
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-sm font-semibold text-slate-700">Karyawan</label>
+                <select name="employeeId" required className={inputCls} defaultValue="">
+                  <option value="" disabled>-- Pilih karyawan --</option>
+                  {employees.map((e) => (
+                    <option key={e.id} value={e.id}>{e.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-sm font-semibold text-slate-700">Tahun</label>
+                <input name="year" type="number" defaultValue={new Date().getFullYear()} className={inputCls} />
+              </div>
+              <div>
+                <label className="mb-1 block text-sm font-semibold text-slate-700">Cuti sudah terpakai (hari)</label>
+                <input name="cutiUsedDays" type="number" min={0} defaultValue={0} className={inputCls} />
+              </div>
+              <div>
+                <label className="mb-1 block text-sm font-semibold text-slate-700">Sisa hutang jam (menit)</label>
+                <input name="hutangJamMenit" type="number" min={0} defaultValue={0} className={inputCls} />
+              </div>
+              <div>
+                <label className="mb-1 block text-sm font-semibold text-slate-700">Sisa hutang hari</label>
+                <input name="hutangHari" type="number" min={0} defaultValue={0} className={inputCls} />
+              </div>
+              <div>
+                <label className="mb-1 block text-sm font-semibold text-slate-700">Catatan</label>
+                <input name="note" className={inputCls} placeholder="Contoh: migrasi aplikasi lama" />
+              </div>
+            </div>
+          </ActionForm>
+          {openingBalances.length > 0 && (
+            <ul className="mt-3 divide-y divide-slate-100">
+              {openingBalances.map((ob) => {
+                const emp = employees.find((e) => e.id === ob.employeeId);
+                return (
+                  <li key={ob.id} className="py-1.5 text-xs text-[#4a5a7d]">
+                    <strong>{emp?.name ?? "—"}</strong> {ob.year}: cuti terpakai {ob.cutiUsedDays} hari •
+                    hutang jam {formatMenit(ob.hutangJamMenit)} • hutang hari {ob.hutangHari}
+                    {ob.recordedBy ? ` • dicatat ${ob.recordedBy}` : ""}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </Card>
+
+      <Card>
+        <SectionTitle
+          title="Perizinan terakhir — edit / batalkan"
+          sub="Koreksi berlog lama→baru; batalkan menandai BATAL (kuota/hutang lepas), bukan menghapus history."
+        />
+        {recentLeaves.length === 0 ? (
+          <p className="text-sm text-[#4a5a7d]">Belum ada perizinan.</p>
+        ) : (
+          <ul className="space-y-3">
+            {recentLeaves.map((l) => {
+              const emp = employees.find((e) => e.id === l.employeeId);
+              return (
+                <li key={l.id} className="rounded-xl border border-slate-200 p-3">
+                  <p className="text-sm">
+                    <strong>{emp?.name ?? "—"}</strong> — {leaveTypeName(l)}{" "}
+                    {l.targetMinutes > 0 ? formatMenit(l.targetMinutes) : `${l.days} hari`} ({l.startDate}
+                    {l.endDate !== l.startDate ? ` s/d ${l.endDate}` : ""}) • {l.status}
+                    {l.isVoid ? " • BATAL" : ""}
+                    {l.isLateSubmission ? ` • TELAT AJU poin ${l.latePoints}` : ""}
+                    {l.obligationStatus !== "none" ? ` • ${OBLIGATION_LABEL[l.obligationStatus] ?? l.obligationStatus}` : ""}
+                  </p>
+                  {!l.isVoid && (
+                    <div className="mt-2 grid gap-3 md:grid-cols-2">
+                      <ActionForm action={editLeaveAction} submitLabel="Simpan Edit" submitClassName="rounded-xl bg-blue-800 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-900 disabled:opacity-50">
+                        <input type="hidden" name="id" value={l.id} />
+                        <div className="grid grid-cols-2 gap-2">
+                          <input name="startDate" type="date" defaultValue={l.startDate} required className={inputCls} aria-label="Tanggal mulai" />
+                          <input name="endDate" type="date" defaultValue={l.endDate} required className={inputCls} aria-label="Tanggal selesai/pengganti" />
+                          <input name="targetMinutes" type="number" min={0} defaultValue={l.targetMinutes} className={inputCls} aria-label="Menit" />
+                          <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                            <input type="checkbox" name="isLate" defaultChecked={l.isLateSubmission} className="h-4 w-4" />
+                            Telat aju
+                          </label>
+                        </div>
+                        <input name="reason" defaultValue={l.reason} required className={inputCls} aria-label="Alasan" />
+                      </ActionForm>
+                      <ActionForm action={cancelLeaveAction} submitLabel="Batalkan Perizinan" submitClassName="rounded-xl bg-rose-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-800 disabled:opacity-50">
+                        <input type="hidden" name="id" value={l.id} />
+                        <input name="reason" required className={inputCls} placeholder="Alasan pembatalan (wajib)" aria-label="Alasan pembatalan" />
+                      </ActionForm>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </Card>

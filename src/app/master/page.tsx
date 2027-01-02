@@ -2,6 +2,7 @@ import { connection } from "next/server";
 import { hasDb } from "@/db";
 import { requireHrd } from "@/lib/session";
 import { getHolidays, getSettingsMap, getTariffs } from "@/lib/data";
+import { CATEGORY_LABEL, getLeaveTypes } from "@/lib/leave";
 import { Card, DbNotice, SectionTitle } from "@/components/ui";
 
 /**
@@ -15,6 +16,7 @@ export default async function MasterPage() {
   const tariffs = await getTariffs();
   const holidays = await getHolidays();
   const cfg = await getSettingsMap();
+  const leaveTypes = await getLeaveTypes(false);
   const officeLat = cfg.office_lat || "";
   const officeLng = cfg.office_lng || "";
 
@@ -44,6 +46,27 @@ export default async function MasterPage() {
             ))}
           </ul>
         )}
+      </Card>
+
+      <Card>
+        <SectionTitle title="Aturan Perizinan" sub="11 jenis izin — diubah Admin di Panel Admin → Perizinan. Poin telat aju tercatat untuk slip gaji." />
+        {leaveTypes.length === 0 ? (
+          <p className="text-sm text-[#4a5a7d]">Belum ada jenis perizinan.</p>
+        ) : (
+          <ul className="divide-y divide-slate-200">
+            {leaveTypes.map((t) => (
+              <li key={t.id} className="py-2 text-sm">
+                <strong>{t.name}</strong> <span className="text-slate-500">({CATEGORY_LABEL[t.category] ?? t.category}{t.active ? "" : " • nonaktif"})</span>
+                <span className="block text-xs text-[#4a5a7d]">
+                  Kuota {t.quotaMonthly ?? "—"}/{t.quotaYearly ?? "—"} {t.quotaUnit}
+                  {t.quotaFreqMonthly != null ? ` • maks ${t.quotaFreqMonthly}x/bln` : ""} • batas aju H{t.maxSubmitDayOffset >= 0 ? "+" : ""}{t.maxSubmitDayOffset} {t.maxSubmitTime} WIB
+                  {t.requiresProof ? " • wajib bukti" : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="mt-2 text-xs text-slate-500">Poin telat aju: {cfg.point_telat_perizinan ?? "1"} poin per pengajuan.</p>
       </Card>
 
       <Card>

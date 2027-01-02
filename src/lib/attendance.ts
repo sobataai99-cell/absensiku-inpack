@@ -1,12 +1,12 @@
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
-import { attendanceLogs, mediaUploads, type employees } from "@/db/schema";
+import { attendanceLogs, leaveRequests, mediaUploads, type employees } from "@/db/schema";
 import { checkGps } from "@/lib/geo";
 import { getSettingsMap, nextStageFromLogs, settingNum, timeWib, todayWib } from "@/lib/data";
 
 export type Employee = typeof employees.$inferSelect;
 
-export const CLOCK_KINDS = ["masuk", "istirahat", "pulang", "lembur"] as const;
+export const CLOCK_KINDS = ["masuk", "istirahat", "pulang", "lembur", "ganti_jam_masuk", "ganti_jam_pulang"] as const;
 export type ClockKind = (typeof CLOCK_KINDS)[number];
 
 export type PunchResult = {
@@ -80,11 +80,32 @@ export async function punchAttendance(
   // Tahap berikutnya ditentukan server dari catatan karyawan ini — tolak
   // bila tidak sesuai urutan.
   const stage = nextStageFromLogs(todayLogs);
+  let leaveRequestId: string | null = null;
   if (kind === "lembur") {
     const hasPulang = todayLogs.some((l) => l.kind === "pulang");
     const hasLembur = todayLogs.some((l) => l.kind === "lembur");
     if (!hasPulang) return { ok: false, message: "Lembur hanya bisa dicatat sesudah absen pulang." };
-    if (hasLembur) return { ok: false, message: "Lembur hari ini sudah tercatat." };
+    if (hasLembur) return { ok: false, message: "Lembur hari ini sudah tercatat (satu kali per hari)." };
+    // Aturan lama: tombol lembur hanya untuk Izin Lembur yang sudah ACC hari ini.
+    const lemburRows = await db
+      .select()
+      .from(leaveRequests)
+      .where(
+        and(
+          eq(leaveRequests.employeeId, employee.id),
+          eq(leaveRequests.category, "lembur"),
+          eq(leaveRequests.status, "disetujui"),
+          eq(leaveRequests.isVoid, false),
+        ),
+      );
+    const izinLembur = lemburRows.find((r) => r.startDate <= date && r.endDate >= date);
+    if (!izinLembur) {
+      return { ok: false, message: "Belum ada Izin Lembur yang disetujui HRD untuk hari ini. Ajukan dulu di tab Perizinan." };
+    }
+    leaveRequestId = izinLembur.id;
+  } else if (kind === "ganti_jam_masuk" || kind === "ganti_jam_pulang") {
+    // Sesi cicilan ganti jam diatur pemanggil (lib/leave + actions);
+    // tahap harian biasa tidak diubah ketukan ini.
   } else if (stage.type === "selesai") {
     return {
       ok: false,
@@ -97,7 +118,7 @@ export async function punchAttendance(
   }
 
   // Foto selfie WAJIB untuk tiap ketukan tombol pintar (masuk/istirahat/pulang).
-  if ((kind === "masuk" || kind === "istirahat" || kind === "pulang") && !photo) {
+  if ((kind === "masuk" || kind === "istirahat" || kind === "pulang" || kind.startsWith("ganti_jam")) && !photo) {
     return { ok: false, message: "Foto selfie wajib sebelum absen. Pastikan kamera aktif lalu tekan tombol absen." };
   }
   let photoId: string | null = null;
@@ -160,6 +181,7 @@ export async function punchAttendance(
       viaEmployeeId: via?.ownerId ?? null,
       viaName: via?.ownerName ?? null,
       borrowStatus: via ? "menunggu" : null,
+      leaveRequestId,
     })
     .returning({ id: attendanceLogs.id });
 
@@ -168,7 +190,7 @@ export async function punchAttendance(
       ? stage.type === "istirahat" && stage.sub === "B-IN"
         ? "Istirahat masuk"
         : "Istirahat keluar"
-      : ({ masuk: "Absen masuk", pulang: "Absen pulang", lembur: "Lembur" }[kind] ?? kind);
+      : ({ masuk: "Absen masuk", pulang: "Absen pulang", lembur: "Lembur", ganti_jam_masuk: "Mulai Ganti Jam", ganti_jam_pulang: "Selesai Ganti Jam" }[kind] ?? kind);
   const message =
     (via ? `${label} ${employee.name} via HP ${via.ownerName} tercatat pukul ${timeWib()} WIB` : `${label} tercatat pukul ${timeWib()} WIB`) +
     (dayStatus === "terlambat" ? " — status: Terlambat." : " — status: Hadir.") +

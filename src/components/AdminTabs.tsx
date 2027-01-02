@@ -9,6 +9,7 @@ const TABS: { href: string; label: string; icon: IconName }[] = [
   { href: "/admin", label: "Karyawan", icon: "Users" },
   { href: "/admin/tarif", label: "Tarif", icon: "Banknote" },
   { href: "/admin/libur", label: "Hari Libur", icon: "CalendarDays" },
+  { href: "/admin/perizinan", label: "Perizinan", icon: "FileText" },
   { href: "/admin/pengaturan", label: "Pengaturan", icon: "Settings" },
 ];
 

@@ -10,6 +10,9 @@ export type PunchStage =
   | { type: "masuk"; label: string }
   | { type: "istirahat"; sub: "B-OUT" | "B-IN"; label: string }
   | { type: "pulang"; label: string }
+  | { type: "lembur"; label: string }
+  | { type: "ganti_jam_masuk"; label: string }
+  | { type: "ganti_jam_pulang"; label: string }
   | { type: "selesai"; label: string };
 
 type GpsReading = { lat: number; lng: number; accuracy: number; at: number };
@@ -35,6 +38,9 @@ const STAGE_STYLE: Record<string, string> = {
   masuk: "bg-gradient-to-r from-emerald-600 to-emerald-800 hover:from-emerald-700 hover:to-emerald-900",
   istirahat: "bg-gradient-to-r from-amber-500 to-orange-700 hover:from-amber-600 hover:to-orange-800",
   pulang: "bg-gradient-to-r from-rose-600 to-red-800 hover:from-rose-700 hover:to-red-900",
+  lembur: "bg-gradient-to-r from-violet-600 to-indigo-800 hover:from-violet-700 hover:to-indigo-900",
+  ganti_jam_masuk: "bg-gradient-to-r from-sky-600 to-blue-800 hover:from-sky-700 hover:to-blue-900",
+  ganti_jam_pulang: "bg-gradient-to-r from-teal-600 to-emerald-800 hover:from-teal-700 hover:to-emerald-900",
 };
 
 /** Jarak haversine sudah tersedia di server (lib/geo) — dipakai juga di klien untuk pil GPS. */

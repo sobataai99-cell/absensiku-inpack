@@ -1,10 +1,11 @@
-import { and, asc, desc, eq, gte, lte } from "drizzle-orm";
+import { and, asc, desc, eq, gte, lte, ne } from "drizzle-orm";
 import { db } from "@/db";
 import {
   attendanceLogs,
   auditLogs,
   employees,
   holidays,
+  leaveOpeningBalances,
   leaveRequests,
   settings,
   workReports,
@@ -132,8 +133,18 @@ export async function getBorrowedPending() {
 
 export async function getLeaves(status?: string) {
   if (!db) return [];
-  const rows = await db.select().from(leaveRequests).orderBy(desc(leaveRequests.createdAt));
+  const rows = await db
+    .select()
+    .from(leaveRequests)
+    .where(eq(leaveRequests.isVoid, false))
+    .orderBy(desc(leaveRequests.createdAt));
   return status ? rows.filter((r) => r.status === status) : rows;
+}
+
+/** Semua perizinan termasuk yang dibatalkan (untuk daftar edit/batal HRD). */
+export async function getAllLeaves() {
+  if (!db) return [];
+  return db.select().from(leaveRequests).orderBy(desc(leaveRequests.createdAt));
 }
 
 export async function getLeavesForEmployee(employeeId: string) {
@@ -141,19 +152,38 @@ export async function getLeavesForEmployee(employeeId: string) {
   return db
     .select()
     .from(leaveRequests)
-    .where(eq(leaveRequests.employeeId, employeeId))
+    .where(and(eq(leaveRequests.employeeId, employeeId), eq(leaveRequests.isVoid, false)))
     .orderBy(desc(leaveRequests.createdAt));
 }
 
-/** Sisa kuota cuti tahun berjalan: kuota tahunan - hari cuti yang sudah disetujui tahun ini. */
+/** Sisa kuota cuti tahun berjalan: kuota prorata tanggal masuk dikurangi
+ * cuti menunggu+disetujui tahun ini dan saldo awal terpakai migrasi. */
 export async function getLeaveBalance(
   employeeId: string,
   year: number,
 ): Promise<{ quota: number; used: number; remaining: number }> {
   const emp = await getEmployeeById(employeeId);
-  const quota = emp?.annualLeaveQuota ?? 12;
+  let quota = emp?.annualLeaveQuota ?? 12;
+  if (emp?.tanggalMasuk) {
+    const [y, m] = emp.tanggalMasuk.split("-").map(Number);
+    if (y === year && m) quota = Math.round((quota * (13 - m)) / 12);
+    else if (y > year) quota = 0;
+  }
   if (!db) return { quota, used: 0, remaining: quota };
   const rows = await db
+    .select()
+    .from(leaveRequests)
+    .where(
+      and(
+        eq(leaveRequests.employeeId, employeeId),
+        eq(leaveRequests.type, "CUTI"),
+        eq(leaveRequests.isVoid, false),
+        ne(leaveRequests.status, "ditolak"),
+        gte(leaveRequests.startDate, `${year}-01-01`),
+        lte(leaveRequests.startDate, `${year}-12-31`),
+      ),
+    );
+  const legacy = await db
     .select()
     .from(leaveRequests)
     .where(
@@ -165,7 +195,17 @@ export async function getLeaveBalance(
         lte(leaveRequests.startDate, `${year}-12-31`),
       ),
     );
-  const used = rows.reduce((s, r) => s + r.days, 0);
+  const ob = await db
+    .select()
+    .from(leaveOpeningBalances)
+    .where(
+      and(eq(leaveOpeningBalances.employeeId, employeeId), eq(leaveOpeningBalances.year, year)),
+    )
+    .limit(1);
+  const used =
+    rows.reduce((sum, r) => sum + r.days, 0) +
+    legacy.reduce((sum, r) => sum + r.days, 0) +
+    (ob[0]?.cutiUsedDays ?? 0);
   return { quota, used, remaining: quota - used };
 }
 

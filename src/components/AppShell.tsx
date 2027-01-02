@@ -29,7 +29,7 @@ const NAV_ADMIN: NavItem[] = [
     href: "/admin/tarif",
     label: "Master",
     icon: "Settings",
-    activePrefixes: ["/admin/tarif", "/admin/libur", "/admin/pengaturan"],
+    activePrefixes: ["/admin/tarif", "/admin/libur", "/admin/perizinan", "/admin/pengaturan"],
   },
 ];
 

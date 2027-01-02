@@ -2,7 +2,7 @@ import { connection } from "next/server";
 import { hasDb } from "@/db";
 import { requireAdmin } from "@/lib/session";
 import { getEmployees, getSettingsMap } from "@/lib/data";
-import { addEmployeeAction, setEmployeePinAction, toggleEmployeeAction } from "@/app/actions";
+import { addEmployeeAction, setEmployeePinAction, setTanggalMasukAction, toggleEmployeeAction } from "@/app/actions";
 import { Card, DbNotice, SectionTitle, btnSecondary, inputCls } from "@/components/ui";
 import ActionForm from "@/components/ActionForm";
 import PasswordInput from "@/components/PasswordInput";
@@ -97,6 +97,10 @@ export default async function AdminPage() {
               <label className="mb-1 block text-sm font-semibold text-slate-700" htmlFor="annualLeaveQuota">Kuota cuti tahunan (hari)</label>
               <input id="annualLeaveQuota" name="annualLeaveQuota" type="number" min={0} defaultValue={12} className={inputCls} />
             </div>
+            <div>
+              <label className="mb-1 block text-sm font-semibold text-slate-700" htmlFor="tanggalMasuk">Tanggal masuk (prorata cuti, boleh kosong)</label>
+              <input id="tanggalMasuk" name="tanggalMasuk" type="date" className={inputCls} />
+            </div>
             <label className="flex items-center gap-2 text-sm font-semibold text-slate-700">
               <input type="checkbox" name="allowOutsideArea" className="h-4 w-4" /> Diizinkan absen di luar area
             </label>
@@ -117,7 +121,7 @@ export default async function AdminPage() {
                     <p className="text-sm font-semibold">{e.name} {!e.active && <span className="text-rose-600">(nonaktif)</span>}</p>
                     <p className="text-xs text-[#4a5a7d]">
                       {e.role === "admin" ? "Admin" : e.role === "hrd" ? "HRD" : "Karyawan"} • {e.type} • Mode gaji {e.salaryMode} • Gaji pokok Rp{e.baseSalary.toLocaleString("id-ID")} • Tunjangan jabatan Rp{e.positionAllowance.toLocaleString("id-ID")} • Tunjangan masa kerja Rp{e.tenureAllowance.toLocaleString("id-ID")} • Target {e.monthlyPcsTarget.toLocaleString("id-ID")} pcs/bulan • Kuota cuti {e.annualLeaveQuota} hari • Jam masuk {e.clockInTime} WIB
-                      {e.radiusMeters != null ? ` • Radius ${e.radiusMeters} m` : ""}{e.allowOutsideArea ? " • Boleh di luar area" : ""}
+                      {e.radiusMeters != null ? ` • Radius ${e.radiusMeters} m` : ""}{e.allowOutsideArea ? " • Boleh di luar area" : ""}{e.tanggalMasuk ? ` • Masuk ${e.tanggalMasuk}` : " • Tanggal masuk belum diisi (kuota cuti penuh)"}
                     </p>
                   </div>
                   <ActionForm
@@ -129,7 +133,11 @@ export default async function AdminPage() {
                     <input type="hidden" name="active" value={e.active ? "false" : "true"} />
                   </ActionForm>
                 </div>
-                <div className="mt-3 max-w-sm">
+                <div className="mt-3 grid max-w-xl gap-3 sm:grid-cols-2">
+                  <ActionForm action={setTanggalMasukAction} submitLabel="Simpan Tanggal Masuk" submitClassName="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+                    <input type="hidden" name="id" value={e.id} />
+                    <input name="tanggalMasuk" type="date" defaultValue={e.tanggalMasuk ?? ""} className={inputCls} aria-label={`Tanggal masuk ${e.name}`} />
+                  </ActionForm>
                   <ActionForm action={setEmployeePinAction} submitLabel="Atur Ulang PIN" submitClassName="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
                     <input type="hidden" name="id" value={e.id} />
                     <div className="flex gap-2">

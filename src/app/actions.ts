@@ -8,14 +8,33 @@ import { db } from "@/db";
 import {
   absensiSessions,
   attendanceLogs,
-  auditLogs,
   employees,
+  gantiJamSessions,
   holidays,
   leaveRequests,
+  leaveTypes,
   settings,
   workReports,
   workTariffs,
 } from "@/db/schema";
+import { logAudit } from "@/lib/audit";
+import {
+  cancelLeave,
+  completeObligation,
+  createLeaveRequest,
+  dayStatusForLeave,
+  decideLeave,
+  distributeGantiJam,
+  editLeave,
+  formatMenit,
+  getLeaveTypeById,
+  getObligations,
+  leaveTypeName,
+  masukNormal,
+  saveOpeningBalance,
+  susulanLeave,
+  uploadProof,
+} from "@/lib/leave";
 import { hashPin, randomToken, verifyPin } from "@/lib/auth";
 import { CLOCK_KINDS, punchAttendance } from "@/lib/attendance";
 import { getCurrentUser, isAdmin, isHrd, SESSION_COOKIE, SESSION_DAYS } from "@/lib/session";
@@ -52,37 +71,6 @@ function toInt(v: FormDataEntryValue | null, fallback = 0): number {
 }
 
 /* ---------- Audit log (Standar Pembalikan Transaksi) ---------- */
-
-type Actor = { id: string; name: string; role: string };
-
-async function logAudit(
-  actor: Actor,
-  e: {
-    action: string;
-    entity: string;
-    entityId?: string | null;
-    employeeId?: string | null;
-    date?: string | null;
-    reason: string;
-    beforeText: string;
-    afterText: string;
-  },
-): Promise<void> {
-  if (!db) return;
-  await db.insert(auditLogs).values({
-    actorId: actor.id,
-    actorName: actor.name,
-    actorRole: actor.role,
-    action: e.action,
-    entity: e.entity,
-    entityId: e.entityId ?? null,
-    employeeId: e.employeeId ?? null,
-    date: e.date ?? null,
-    reason: e.reason,
-    beforeText: e.beforeText,
-    afterText: e.afterText,
-  });
-}
 
 function logText(l: { date: string; kind: string; clockTime: Date; dayStatus: string }): string {
   return `${l.date} ${l.kind} ${timeWib(l.clockTime)} WIB status ${DAY_STATUS_LABEL[l.dayStatus] ?? l.dayStatus}`;
@@ -139,6 +127,19 @@ export async function clockAction(_prev: ActionResult, formData: FormData): Prom
   const user = await getCurrentUser();
   if (!user) return { ok: false, message: "Sesi habis. Silakan masuk lagi." };
   if (!db) return noDb();
+  const kindAwal = String(formData.get("kind") ?? "");
+  if (kindAwal === "ganti_jam_masuk" || kindAwal === "ganti_jam_pulang") {
+    const obligations = await getObligations(user.id);
+    if (kindAwal === "ganti_jam_masuk" && obligations.openSession) {
+      return { ok: false, message: "Sesi ganti jam masih berjalan — selesaikan dulu." };
+    }
+    if (kindAwal === "ganti_jam_masuk" && obligations.gantiJam.length === 0) {
+      return { ok: false, message: "Tidak ada hutang ganti jam aktif." };
+    }
+    if (kindAwal === "ganti_jam_pulang" && !obligations.openSession) {
+      return { ok: false, message: "Tidak ada sesi ganti jam yang berjalan hari ini." };
+    }
+  }
   const latRaw = formData.get("lat");
   const lngRaw = formData.get("lng");
   const result = await punchAttendance(user, {
@@ -149,12 +150,81 @@ export async function clockAction(_prev: ActionResult, formData: FormData): Prom
     note: String(formData.get("note") ?? "").trim() || null,
   });
   if (result.ok) {
+    const kind = String(formData.get("kind") ?? "");
+    if (kind === "ganti_jam_masuk" || kind === "ganti_jam_pulang") {
+      const gj = await handleGantiJamSession(user, kind, result.logId ?? null);
+      revalidatePath("/absen");
+      revalidatePath("/izin");
+      revalidatePath("/hrd");
+      return { ok: gj.ok, message: gj.message };
+    }
     revalidatePath("/");
     revalidatePath("/absen");
     revalidatePath("/rekap");
     revalidatePath("/hrd");
   }
   return { ok: result.ok, message: result.message };
+}
+
+/** Sesi cicilan ganti jam sesudah ketukan selfie+GPS tercatat: mulai membuka
+ * sesi pada kewajiban tertua, selesai menutup sesi dan mendistribusikan
+ * menitnya FIFO ke kewajiban aktif (kelebihan tidak terbuang). */
+async function handleGantiJamSession(
+  user: { id: string; name: string; role: string },
+  kind: string,
+  logId: string | null,
+): Promise<ActionResult> {
+  if (!db) return noDb();
+  const obligations = await getObligations(user.id);
+  if (kind === "ganti_jam_masuk") {
+    if (obligations.openSession) {
+      return { ok: false, message: "Sesi ganti jam masih berjalan — selesaikan dulu." };
+    }
+    const target = obligations.gantiJam[0];
+    if (!target) return { ok: false, message: "Tidak ada hutang ganti jam aktif." };
+    await db.insert(gantiJamSessions).values({
+      leaveRequestId: target.id,
+      employeeId: user.id,
+      date: todayWib(),
+      inTime: new Date(),
+      inLogId: logId,
+      status: "open",
+    });
+    if (logId) {
+      await db.update(attendanceLogs).set({ leaveRequestId: target.id }).where(eq(attendanceLogs.id, logId));
+    }
+    return {
+      ok: true,
+      message: `Mulai Ganti Jam tercatat pukul ${timeWib()} WIB. Sisa hutang ${formatMenit(obligations.hutangJamMenit)}. Tekan Selesai Ganti Jam bila sudah cukup.`,
+    };
+  }
+  const session = obligations.openSession;
+  if (!session) return { ok: false, message: "Tidak ada sesi ganti jam yang berjalan hari ini." };
+  const outTime = new Date();
+  const minutes = Math.max(0, Math.round((outTime.getTime() - session.inTime.getTime()) / 60000));
+  const allocations = await distributeGantiJam(user.id, minutes);
+  await db
+    .update(gantiJamSessions)
+    .set({ outTime, realizedMinutes: minutes, outLogId: logId, status: "closed", allocations: JSON.stringify(allocations) })
+    .where(eq(gantiJamSessions.id, session.id));
+  if (logId) {
+    await db.update(attendanceLogs).set({ leaveRequestId: session.leaveRequestId }).where(eq(attendanceLogs.id, logId));
+  }
+  const after = await getObligations(user.id);
+  await logAudit(user, {
+    action: "cicilan_ganti_jam",
+    entity: "ganti_jam_sessions",
+    entityId: session.id,
+    employeeId: user.id,
+    date: session.date,
+    reason: `Cicilan ganti jam ${minutes} menit didistribusikan FIFO ke ${allocations.length} kewajiban`,
+    beforeText: `Hutang jam ${formatMenit(obligations.hutangJamMenit)}`,
+    afterText: `Hutang jam ${formatMenit(after.hutangJamMenit)}`,
+  });
+  return {
+    ok: true,
+    message: `Selesai Ganti Jam: ${formatMenit(minutes)} tercicil (FIFO). Sisa hutang jam ${formatMenit(after.hutangJamMenit)}.`,
+  };
 }
 
 /* ---------- Absen Pinjam HP ---------- */
@@ -641,226 +711,334 @@ export async function cancelAttendanceAction(_prev: ActionResult, formData: Form
   };
 }
 
-/* ---------- Izin & Cuti ---------- */
+/* ---------- Perizinan (Tahap 3: 11 jenis, kewajiban, lembur) ---------- */
+
+function leaveInputFromForm(formData: FormData) {
+  return {
+    startDate: String(formData.get("startDate") ?? ""),
+    endDate: String(formData.get("endDate") ?? formData.get("startDate") ?? ""),
+    targetMinutes: toInt(formData.get("targetMinutes"), 0),
+    startTime: String(formData.get("startTime") ?? "") || null,
+    endTime: String(formData.get("endTime") ?? "") || null,
+    reason: String(formData.get("reason") ?? "").trim(),
+    proofDataUrl: String(formData.get("proof") ?? "") || null,
+  };
+}
 
 export async function leaveAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
   const user = await getCurrentUser();
   if (!user) return { ok: false, message: "Sesi habis. Silakan masuk lagi." };
   if (!db) return noDb();
-  const type = String(formData.get("type") ?? "");
-  const startDate = String(formData.get("startDate") ?? "");
-  const endDate = String(formData.get("endDate") ?? startDate);
-  const reason = String(formData.get("reason") ?? "").trim();
-  if (!["izin", "sakit", "cuti"].includes(type) || !startDate || !reason) {
-    return { ok: false, message: "Lengkapi jenis, tanggal, dan alasan pengajuan." };
+  const lt = await getLeaveTypeById(String(formData.get("leaveTypeId") ?? ""));
+  if (!lt) return { ok: false, message: "Pilih jenis perizinan." };
+  const result = await createLeaveRequest(user, lt, leaveInputFromForm(formData));
+  if (result.ok) {
+    revalidatePath("/izin");
+    revalidatePath("/hrd");
+    revalidatePath("/absen");
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate < startDate) {
-    return { ok: false, message: "Tanggal selesai tidak boleh sebelum tanggal mulai." };
+  return result;
+}
+
+export async function uploadProofAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user) return { ok: false, message: "Sesi habis. Silakan masuk lagi." };
+  if (!db) return noDb();
+  const result = await uploadProof(user, String(formData.get("id") ?? ""), String(formData.get("proof") ?? ""));
+  if (result.ok) {
+    revalidatePath("/izin");
+    revalidatePath("/hrd");
   }
-  const days =
-    Math.max(
-      1,
-      Math.round(
-        (new Date(endDate).getTime() - new Date(startDate).getTime()) / (1000 * 60 * 60 * 24),
-      ) + 1,
-    );
-  if (type === "cuti") {
-    const bal = await getLeaveBalance(user.id, new Date(startDate).getFullYear());
-    if (days > bal.remaining) {
-      return { ok: false, message: `Sisa cuti Anda ${bal.remaining} hari — pengajuan ${days} hari melebihi kuota.` };
-    }
-  }
-  await db.insert(leaveRequests).values({
-    employeeId: user.id,
-    type,
-    startDate,
-    endDate,
-    days,
-    reason,
-  });
-  revalidatePath("/izin");
-  revalidatePath("/hrd");
-  return { ok: true, message: `Pengajuan ${type} ${days} hari terkirim, menunggu persetujuan HRD.` };
+  return result;
 }
 
 export async function decideLeaveAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
   const user = await getCurrentUser();
   if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh memutuskan." };
   if (!db) return noDb();
-  const id = String(formData.get("id") ?? "");
-  const decision = String(formData.get("decision") ?? "");
-  if (!["disetujui", "ditolak"].includes(decision)) return { ok: false, message: "Keputusan tidak dikenal." };
-  const rows = await db.select().from(leaveRequests).where(eq(leaveRequests.id, id)).limit(1);
-  const leave = rows[0];
-  if (!leave) return { ok: false, message: "Pengajuan tidak ditemukan." };
-  if (leave.status !== "menunggu") {
-    return { ok: false, message: `Pengajuan ini sudah ${leave.status} (anti dobel keputusan).` };
+  const result = await decideLeave(user, String(formData.get("id") ?? ""), String(formData.get("decision") ?? ""));
+  if (result.ok) {
+    revalidatePath("/izin");
+    revalidatePath("/hrd");
+    revalidatePath("/rekap");
+    revalidatePath("/absen");
   }
-  const updated = await db
-    .update(leaveRequests)
-    .set({ status: decision, decidedBy: user.name, decidedAt: new Date() })
-    .where(and(eq(leaveRequests.id, id), eq(leaveRequests.status, "menunggu")))
-    .returning({ id: leaveRequests.id });
-  if (updated.length === 0) return { ok: false, message: "Pengajuan baru saja diputuskan. Muat ulang halaman." };
-  const emp = await getEmployeeById(leave.employeeId);
-  await logAudit(user, {
-    action: decision === "disetujui" ? "setujui_izin" : "tolak_izin",
-    entity: "leave_requests",
-    entityId: id,
-    employeeId: leave.employeeId,
-    date: leave.startDate,
-    reason: leave.reason,
-    beforeText: `${emp?.name ?? ""} ${LEAVE_TYPE_LABEL[leave.type] ?? leave.type} ${leave.startDate} s/d ${leave.endDate} menunggu`,
-    afterText: decision,
-  });
-  if (decision === "disetujui") {
-    // Standar Pembalikan: penanda Tanpa Kabar di rentang izin dibalik jadi
-    // status izin DI BARIS YANG SAMA berlog — bukan dihapus permanen.
-    const tkRows = await db
-      .select()
-      .from(attendanceLogs)
-      .where(
-        and(
-          eq(attendanceLogs.employeeId, leave.employeeId),
-          eq(attendanceLogs.kind, "masuk"),
-          eq(attendanceLogs.dayStatus, "tanpa_kabar"),
-          eq(attendanceLogs.isVoid, false),
-          gte(attendanceLogs.date, leave.startDate),
-          lte(attendanceLogs.date, leave.endDate),
-        ),
-      );
-    for (const tk of tkRows) {
-      await db
-        .update(attendanceLogs)
-        .set({ dayStatus: leave.type, note: leave.reason, recordedBy: user.name, isManual: true })
-        .where(and(eq(attendanceLogs.id, tk.id), eq(attendanceLogs.dayStatus, "tanpa_kabar")));
-      await logAudit(user, {
-        action: "izin_susulan",
-        entity: "attendance_logs",
-        entityId: tk.id,
-        employeeId: leave.employeeId,
-        date: tk.date,
-        reason: leave.reason,
-        beforeText: `${emp?.name ?? ""} ${logText(tk)}`,
-        afterText: `${emp?.name ?? ""} ${tk.date} masuk status ${LEAVE_TYPE_LABEL[leave.type] ?? leave.type} (izin disetujui, baris yang sama)`,
-      });
-    }
-  }
-  revalidatePath("/izin");
-  revalidatePath("/hrd");
-  revalidatePath("/rekap");
-  return { ok: true, message: `Pengajuan ${decision}.` };
+  return result;
 }
 
-/* ---------- Daftar Tidak Hadir (Panel HRD) — HRD dan Admin ---------- */
-
 /**
- * Izin susulan yang ditentukan HRD/Admin untuk karyawan yang tidak masuk:
- * jenis dari daftar jenis izin yang sudah ada, tanggal + alasan wajib,
- * langsung DISETUJUI atas nama HRD/Admin yang menentukan (bukan menunggu).
- * Penanda "susulan" disimpan di kolom note agar jejaknya jelas di riwayat.
+ * Izin susulan ditentukan HRD/Admin dari Daftar Tidak Hadir / hari bolong:
+ * 11 jenis, langsung disetujui, melewati kuota (aturan lama), opsi tanda
+ * telat + langsung selesai kewajiban.
  */
 export async function susulanLeaveAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
   const user = await getCurrentUser();
   if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh menentukan izin susulan." };
   if (!db) return noDb();
-  const employeeId = String(formData.get("employeeId") ?? "");
-  const date = String(formData.get("date") ?? "");
-  const type = String(formData.get("type") ?? "");
-  const reason = String(formData.get("reason") ?? "").trim();
-  if (!employeeId || !date || !["izin", "sakit", "cuti"].includes(type) || !reason) {
-    return { ok: false, message: "Lengkapi karyawan, tanggal, jenis izin, dan alasan." };
-  }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > todayWib()) {
-    return { ok: false, message: "Tanggal tidak valid atau masih di masa depan." };
-  }
-  if (isSundayWib(date) || (await isHoliday(date))) {
-    return { ok: false, message: "Tanggal itu hari libur — tidak perlu izin susulan." };
-  }
-  const emp = await getEmployeeById(employeeId);
+  const emp = await getEmployeeById(String(formData.get("employeeId") ?? ""));
   if (!emp) return { ok: false, message: "Karyawan tidak ditemukan." };
-  const logs = await db
-    .select()
-    .from(attendanceLogs)
-    .where(
-      and(
-        eq(attendanceLogs.employeeId, employeeId),
-        eq(attendanceLogs.date, date),
-        eq(attendanceLogs.isVoid, false),
-      ),
-    );
-  if (logs.some((l) => l.kind === "masuk" && l.dayStatus !== "tanpa_kabar")) {
-    return { ok: false, message: `${emp.name} sudah absen masuk pada ${date}.` };
-  }
-  const existing = await db
-    .select()
-    .from(leaveRequests)
-    .where(eq(leaveRequests.employeeId, employeeId));
-  if (existing.some((l) => l.status !== "ditolak" && l.startDate <= date && l.endDate >= date)) {
-    return { ok: false, message: `${emp.name} sudah punya pengajuan izin untuk ${date}.` };
-  }
-  if (type === "cuti") {
-    const bal = await getLeaveBalance(employeeId, new Date(`${date}T12:00:00+07:00`).getFullYear());
-    if (1 > bal.remaining) {
-      return { ok: false, message: `Sisa cuti ${emp.name} ${bal.remaining} hari — izin susulan cuti tidak bisa disimpan.` };
-    }
-  }
-  // Standar Pembalikan: bila hari itu sempat ditandai Tanpa Kabar, statusnya
-  // dibalik jadi izin DI BARIS YANG SAMA (bukan dihapus permanen), berlog
-  // lama → baru, sehingga rekap berubah tepat satu kali tanpa baris dobel.
-  const label = LEAVE_TYPE_LABEL[type] ?? type;
-  const tkRows = logs.filter((l) => l.kind === "masuk" && l.dayStatus === "tanpa_kabar");
-  for (const tk of tkRows) {
-    const updated = await db
-      .update(attendanceLogs)
-      .set({ dayStatus: type, note: reason, recordedBy: user.name, isManual: true })
-      .where(
-        and(
-          eq(attendanceLogs.id, tk.id),
-          eq(attendanceLogs.dayStatus, "tanpa_kabar"),
-          eq(attendanceLogs.isVoid, false),
-        ),
-      )
-      .returning({ id: attendanceLogs.id });
-    if (updated.length > 0) {
-      await logAudit(user, {
-        action: "izin_susulan",
-        entity: "attendance_logs",
-        entityId: tk.id,
-        employeeId,
-        date,
-        reason,
-        beforeText: `${emp.name} ${logText(tk)}`,
-        afterText: `${emp.name} ${date} masuk status ${label} (izin susulan, baris yang sama)`,
-      });
-    }
-  }
-  const insertedLeave = await db.insert(leaveRequests).values({
-    employeeId,
-    type,
+  const lt = await getLeaveTypeById(String(formData.get("leaveTypeId") ?? ""));
+  if (!lt) return { ok: false, message: "Pilih jenis izin." };
+  const date = String(formData.get("date") ?? "");
+  if (isSundayWib(date)) return { ok: false, message: "Tanggal itu hari Minggu — tidak perlu izin susulan." };
+  if (await isHoliday(date)) return { ok: false, message: "Tanggal itu hari libur — tidak perlu izin susulan." };
+  const result = await susulanLeave(user, emp, lt, {
     startDate: date,
-    endDate: date,
-    days: 1,
-    reason,
-    status: "disetujui",
-    decidedBy: user.name,
-    decidedAt: new Date(),
-    note: `Izin susulan — ditentukan ${user.name} pada ${todayWib()}.`,
-  }).returning({ id: leaveRequests.id });
-  await logAudit(user, {
-    action: "izin_susulan",
-    entity: "leave_requests",
-    entityId: insertedLeave[0]?.id ?? null,
-    employeeId,
-    date,
-    reason,
-    beforeText: tkRows.length > 0 ? `${emp.name} ${date} Tanpa Kabar` : `${emp.name} ${date} tidak hadir`,
-    afterText: `${emp.name} ${date} ${label} disetujui (izin susulan)`,
+    endDate: String(formData.get("endDate") ?? "") || date,
+    targetMinutes: toInt(formData.get("targetMinutes"), 0),
+    reason: String(formData.get("reason") ?? "").trim(),
+    isLate: formData.get("isLate") === "on",
+    markCompleted: formData.get("markCompleted") === "on",
   });
-  revalidatePath("/hrd");
+  if (result.ok) {
+    revalidatePath("/hrd");
+    revalidatePath("/izin");
+    revalidatePath("/rekap");
+    revalidatePath("/absen");
+  }
+  return result;
+}
+
+/** Masuk Normal (lupa absen): 4 ketukan baku 08:00/12:00/13:00/17:00. */
+export async function masukNormalAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh mencatat Masuk Normal." };
+  if (!db) return noDb();
+  const emp = await getEmployeeById(String(formData.get("employeeId") ?? ""));
+  if (!emp) return { ok: false, message: "Karyawan tidak ditemukan." };
+  const result = await masukNormal(
+    user,
+    emp,
+    String(formData.get("date") ?? ""),
+    String(formData.get("reason") ?? "").trim(),
+  );
+  if (result.ok) {
+    revalidatePath("/hrd");
+    revalidatePath("/rekap");
+    revalidatePath("/absen");
+  }
+  return result;
+}
+
+export async function editLeaveAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh mengedit perizinan." };
+  if (!db) return noDb();
+  const result = await editLeave(user, String(formData.get("id") ?? ""), {
+    ...leaveInputFromForm(formData),
+    isLate: formData.get("isLate") === "on",
+  });
+  if (result.ok) {
+    revalidatePath("/hrd");
+    revalidatePath("/izin");
+    revalidatePath("/rekap");
+  }
+  return result;
+}
+
+export async function cancelLeaveAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh membatalkan perizinan." };
+  if (!db) return noDb();
+  const result = await cancelLeave(
+    user,
+    String(formData.get("id") ?? ""),
+    String(formData.get("reason") ?? "").trim(),
+  );
+  if (result.ok) {
+    revalidatePath("/hrd");
+    revalidatePath("/izin");
+    revalidatePath("/rekap");
+    revalidatePath("/absen");
+  }
+  return result;
+}
+
+export async function completeObligationAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh menandai kewajiban selesai." };
+  if (!db) return noDb();
+  const result = await completeObligation(
+    user,
+    String(formData.get("id") ?? ""),
+    String(formData.get("reason") ?? "").trim(),
+  );
+  if (result.ok) {
+    revalidatePath("/hrd");
+    revalidatePath("/izin");
+    revalidatePath("/absen");
+  }
+  return result;
+}
+
+/** Saldo awal migrasi per karyawan (admin/HRD): cuti terpakai + hutang. */
+export async function saveOpeningBalanceAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isHrd(user)) return { ok: false, message: "Hanya HRD/Admin yang boleh memasukkan saldo awal." };
+  if (!db) return noDb();
+  const emp = await getEmployeeById(String(formData.get("employeeId") ?? ""));
+  if (!emp) return { ok: false, message: "Pilih karyawan." };
+  const result = await saveOpeningBalance(user, emp, {
+    year: toInt(formData.get("year"), new Date().getFullYear()),
+    cutiUsedDays: toInt(formData.get("cutiUsedDays"), 0),
+    hutangJamMenit: toInt(formData.get("hutangJamMenit"), 0),
+    hutangHari: toInt(formData.get("hutangHari"), 0),
+    note: String(formData.get("note") ?? "").trim(),
+  });
+  if (result.ok) {
+    revalidatePath("/hrd");
+    revalidatePath("/izin");
+    revalidatePath("/absen");
+  }
+  return result;
+}
+
+/* ---------- Admin: Master jenis perizinan (Pengaturan Perizinan) ---------- */
+
+function leaveTypeText(t: {
+  name: string; category: string; quotaMonthly: number | null; quotaYearly: number | null;
+  quotaUnit: string; quotaFreqMonthly: number | null; maxSubmitDayOffset: number;
+  maxSubmitTime: string; requiresProof: boolean; missingPunchEffect: string; active: boolean;
+}): string {
+  return `${t.name} [${t.category}] kuota ${t.quotaMonthly ?? "—"}/${t.quotaYearly ?? "—"} ${t.quotaUnit} frek ${t.quotaFreqMonthly ?? "—"}x batas H${t.maxSubmitDayOffset >= 0 ? "+" : ""}${t.maxSubmitDayOffset} ${t.maxSubmitTime} bukti=${t.requiresProof ? "wajib" : "tidak"} efek=${t.missingPunchEffect} aktif=${t.active}`;
+}
+
+/** Tambah/ubah jenis perizinan — aturan bisnis bisa diubah Admin, berlog
+ * lama→baru; pengajuan lama memakai snapshot nama/poinnya. */
+export async function saveLeaveTypeAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengubah aturan perizinan." };
+  if (!db) return noDb();
+  const id = String(formData.get("id") ?? "") || null;
+  const code = String(formData.get("code") ?? "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "_");
+  const name = String(formData.get("name") ?? "").trim();
+  const category = String(formData.get("category") ?? "izin");
+  if (!code || !name || !["izin", "ganti_hari", "ganti_jam", "lembur"].includes(category)) {
+    return { ok: false, message: "Lengkapi kode, nama, dan kategori jenis izin." };
+  }
+  const numOrNull = (key: string): number | null | undefined => {
+    const raw = String(formData.get(key) ?? "").trim();
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : undefined;
+  };
+  const quotaMonthly = numOrNull("quotaMonthly");
+  const quotaYearly = numOrNull("quotaYearly");
+  const quotaFreqMonthly = numOrNull("quotaFreqMonthly");
+  const maxSubmitDayOffset = toInt(formData.get("maxSubmitDayOffset"), 0);
+  const maxSubmitTime = String(formData.get("maxSubmitTime") ?? "23:59");
+  if (quotaMonthly === undefined || quotaYearly === undefined || quotaFreqMonthly === undefined) {
+    return { ok: false, message: "Kuota harus angka 0 atau lebih, atau kosongkan bila tanpa batas." };
+  }
+  if (!/^\d{2}:\d{2}$/.test(maxSubmitTime) || maxSubmitDayOffset < -7 || maxSubmitDayOffset > 7) {
+    return { ok: false, message: "Batas aju: offset hari -7 s/d 7 dan jam format HH:MM." };
+  }
+  const values = {
+    code,
+    name,
+    category,
+    requiresReplacementDate: formData.get("requiresReplacementDate") === "on",
+    requiresDurationMinutes: formData.get("requiresDurationMinutes") === "on",
+    requiresProof: formData.get("requiresProof") === "on",
+    maxSubmitDayOffset,
+    maxSubmitTime,
+    quotaMonthly,
+    quotaYearly,
+    quotaUnit: String(formData.get("quotaUnit") ?? "hari") === "menit" ? "menit" : "hari",
+    quotaFreqMonthly,
+    missingPunchEffect: ["exempt_all", "tolerate_1", "none"].includes(String(formData.get("missingPunchEffect")))
+      ? String(formData.get("missingPunchEffect"))
+      : "exempt_all",
+    sortOrder: toInt(formData.get("sortOrder"), 99),
+    active: formData.get("active") === "on",
+    updatedAt: new Date(),
+  };
+  const byCode = (await db.select().from(leaveTypes).where(eq(leaveTypes.code, code)).limit(1))[0];
+  const byId = id ? (await db.select().from(leaveTypes).where(eq(leaveTypes.id, id)).limit(1))[0] : undefined;
+  if (id && !byId) return { ok: false, message: "Jenis izin tidak ditemukan. Muat ulang halaman." };
+  if (byCode && byId && byCode.id !== byId.id) {
+    return { ok: false, message: `Kode ${code} sudah dipakai jenis "${byCode.name}". Pakai kode lain.` };
+  }
+  const existing = byId ?? byCode;
+  if (existing) {
+    await db.update(leaveTypes).set(values).where(eq(leaveTypes.id, existing.id));
+    await logAudit(user, {
+      action: "ubah_jenis_izin",
+      entity: "leave_types",
+      entityId: existing.id,
+      reason: "Ubah aturan perizinan (berlaku pengajuan berikutnya; data lama tidak berubah)",
+      beforeText: leaveTypeText(existing),
+      afterText: leaveTypeText(values),
+    });
+    revalidatePath("/admin/perizinan");
+    revalidatePath("/izin");
+    revalidatePath("/master");
+    return { ok: true, message: `Aturan ${name} diubah. Berlaku untuk pengajuan berikutnya.` };
+  }
+  const inserted = await db.insert(leaveTypes).values(values).returning({ id: leaveTypes.id });
+  await logAudit(user, {
+    action: "tambah_jenis_izin",
+    entity: "leave_types",
+    entityId: inserted[0].id,
+    reason: "Jenis perizinan baru",
+    beforeText: "—",
+    afterText: leaveTypeText(values),
+  });
+  revalidatePath("/admin/perizinan");
   revalidatePath("/izin");
-  revalidatePath("/rekap");
-  return { ok: true, message: `Izin susulan ${label} untuk ${emp.name} pada ${date} tersimpan (disetujui oleh ${user.name}).` };
+  revalidatePath("/master");
+  return { ok: true, message: `Jenis izin ${name} ditambahkan.` };
+}
+
+/** Poin telat aju perizinan (pengaturan, berlog). */
+export async function saveLeavePointAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengubah pengaturan perizinan." };
+  if (!db) return noDb();
+  const poin = toInt(formData.get("pointTelatPerizinan"), -1);
+  if (poin < 0) return { ok: false, message: "Poin telat aju harus angka 0 atau lebih." };
+  const before = await getSettingsMap();
+  await db
+    .insert(settings)
+    .values({ key: "point_telat_perizinan", value: String(poin) })
+    .onConflictDoUpdate({ target: settings.key, set: { value: String(poin), updatedAt: new Date() } });
+  await logAudit(user, {
+    action: "ubah_pengaturan",
+    entity: "settings",
+    reason: "Ubah poin telat aju perizinan",
+    beforeText: `point_telat_perizinan: ${before.point_telat_perizinan ?? "1"}`,
+    afterText: `point_telat_perizinan: ${poin}`,
+  });
+  revalidatePath("/admin/perizinan");
+  return { ok: true, message: `Poin telat aju perizinan disimpan: ${poin} poin.` };
+}
+
+/** Tanggal masuk karyawan (prorata cuti) — Admin, berlog. Kosong = penuh. */
+export async function setTanggalMasukAction(_prev: ActionResult, formData: FormData): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!user || !isAdmin(user)) return { ok: false, message: "Hanya Admin yang boleh mengubah tanggal masuk." };
+  if (!db) return noDb();
+  const id = String(formData.get("id") ?? "");
+  const tanggalMasuk = String(formData.get("tanggalMasuk") ?? "").trim() || null;
+  if (tanggalMasuk && !/^\d{4}-\d{2}-\d{2}$/.test(tanggalMasuk)) {
+    return { ok: false, message: "Tanggal masuk tidak valid." };
+  }
+  const emp = await getEmployeeById(id);
+  if (!emp) return { ok: false, message: "Karyawan tidak ditemukan." };
+  await db.update(employees).set({ tanggalMasuk }).where(eq(employees.id, id));
+  await logAudit(user, {
+    action: "ubah_tanggal_masuk",
+    entity: "employees",
+    entityId: id,
+    employeeId: id,
+    reason: "Tanggal masuk untuk prorata cuti",
+    beforeText: `${emp.name} tanggal masuk: ${emp.tanggalMasuk ?? "— (kuota penuh)"}`,
+    afterText: `${emp.name} tanggal masuk: ${tanggalMasuk ?? "— (kuota penuh)"}`,
+  });
+  revalidatePath("/admin");
+  revalidatePath("/izin");
+  revalidatePath("/hrd");
+  return { ok: true, message: `Tanggal masuk ${emp.name} disimpan${tanggalMasuk ? ` (${tanggalMasuk})` : " (dikosongkan = kuota cuti penuh)"}.` };
 }
 
 /**
@@ -1166,6 +1344,9 @@ export async function addEmployeeAction(_prev: ActionResult, formData: FormData)
     allowOutsideArea: formData.get("allowOutsideArea") === "on",
     pinHash: hashPin(pin),
     annualLeaveQuota: annualLeaveQuota as number,
+    tanggalMasuk: /^\d{4}-\d{2}-\d{2}$/.test(String(formData.get("tanggalMasuk") ?? ""))
+      ? String(formData.get("tanggalMasuk"))
+      : null,
   });
   revalidatePath("/admin");
   return { ok: true, message: `Karyawan ${name} ditambahkan. Beri tahu PIN-nya secara langsung — PIN tidak ditampilkan di sini.` };

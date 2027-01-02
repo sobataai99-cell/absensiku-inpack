@@ -39,6 +39,9 @@ export const employees = pgTable("employees", {
   pinHash: text("pin_hash").notNull(),
   active: boolean("active").notNull().default(true),
   annualLeaveQuota: integer("annual_leave_quota").notNull().default(12),
+  /** Tanggal masuk kerja (YYYY-MM-DD) untuk prorata cuti (keputusan Amir
+   * 2026-12-10). Kosong = kuota penuh. */
+  tanggalMasuk: text("tanggal_masuk"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
@@ -96,6 +99,8 @@ export const attendanceLogs = pgTable("attendance_logs", {
   borrowStatus: text("borrow_status"),
   borrowDecidedBy: text("borrow_decided_by"),
   borrowDecidedAt: timestamp("borrow_decided_at"),
+  /** Tautan ke perizinan terkait (lembur disetujui / sesi ganti jam). */
+  leaveRequestId: uuid("leave_request_id"),
   /** Pembatalan (Standar Pembalikan): baris TIDAK dihapus, ditandai batal dan
    * dikeluarkan dari rekap/tahap absen; jejaknya di absensi_audit_logs. */
   isVoid: boolean("is_void").notNull().default(false),
@@ -105,24 +110,110 @@ export const attendanceLogs = pgTable("attendance_logs", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
+export const leaveTypes = pgTable("leave_types", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  code: text("code").notNull().unique(),
+  name: text("name").notNull(),
+  /** izin | ganti_hari | ganti_jam | lembur */
+  category: text("category").notNull().default("izin"),
+  requiresReplacementDate: boolean("requires_replacement_date").notNull().default(false),
+  requiresDurationMinutes: boolean("requires_duration_minutes").notNull().default(false),
+  requiresProof: boolean("requires_proof").notNull().default(false),
+  /** Batas aju relatif tanggal mulai: -1=H-1, 0=H-0, 1=H+1 (aturan lama). */
+  maxSubmitDayOffset: integer("max_submit_day_offset").notNull().default(0),
+  maxSubmitTime: text("max_submit_time").notNull().default("23:59"),
+  quotaMonthly: integer("quota_monthly"),
+  quotaYearly: integer("quota_yearly"),
+  /** hari | menit */
+  quotaUnit: text("quota_unit").notNull().default("hari"),
+  quotaFreqMonthly: integer("quota_freq_monthly"),
+  /** exempt_all | tolerate_1 | none — efek ke hitungan absen bolong. */
+  missingPunchEffect: text("missing_punch_effect").notNull().default("exempt_all"),
+  sortOrder: integer("sort_order").notNull().default(0),
+  active: boolean("active").notNull().default(true),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
 export const leaveRequests = pgTable("leave_requests", {
   id: uuid("id").primaryKey().defaultRandom(),
   employeeId: uuid("employee_id")
     .notNull()
     .references(() => employees.id),
-  /** izin | sakit | cuti */
+  /** Kode jenis izin (CUTI, SAKIT_SURAT, ...). Baris lama: izin|sakit|cuti. */
   type: text("type").notNull(),
+  leaveTypeId: uuid("leave_type_id").references(() => leaveTypes.id),
+  /** Snapshot nama jenis saat diajukan — ubah master tidak mengubah history. */
+  typeName: text("type_name"),
+  /** izin | ganti_hari | ganti_jam | lembur */
+  category: text("category").notNull().default("izin"),
   startDate: text("start_date").notNull(),
   endDate: text("end_date").notNull(),
   days: integer("days").notNull().default(1),
+  /** Target menit kewajiban (ganti jam / kurang jam). */
+  targetMinutes: integer("target_minutes").notNull().default(0),
+  realizedMinutes: integer("realized_minutes").notNull().default(0),
+  startTime: text("start_time"),
+  endTime: text("end_time"),
   reason: text("reason").notNull().default(""),
   proofId: uuid("proof_id").references(() => mediaUploads.id),
+  /** tidak_wajib | belum_upload | sudah_upload */
+  proofStatus: text("proof_status").notNull().default("tidak_wajib"),
+  proofUploadedAt: timestamp("proof_uploaded_at"),
+  isLateSubmission: boolean("is_late_submission").notNull().default(false),
+  /** Poin telat aju tercatat untuk slip Tahap 5 (snapshot nilai pengaturan). */
+  latePoints: integer("late_points").notNull().default(0),
   /** menunggu | disetujui | ditolak */
   status: text("status").notNull().default("menunggu"),
+  /** none | aktif | kurang | selesai */
+  obligationStatus: text("obligation_status").notNull().default("none"),
   decidedBy: text("decided_by"),
   decidedAt: timestamp("decided_at"),
   note: text("note"),
+  /** Pembatalan perizinan (Standar Pembalikan): ditandai BATAL, bukan dihapus. */
+  isVoid: boolean("is_void").notNull().default(false),
+  voidedBy: text("voided_by"),
+  voidedAt: timestamp("voided_at"),
+  voidReason: text("void_reason"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+/** Sesi cicilan ganti jam: mulai–selesai, menit terealisasi, distribusi FIFO. */
+export const gantiJamSessions = pgTable("ganti_jam_sessions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  leaveRequestId: uuid("leave_request_id")
+    .notNull()
+    .references(() => leaveRequests.id),
+  employeeId: uuid("employee_id")
+    .notNull()
+    .references(() => employees.id),
+  date: text("date").notNull(),
+  inTime: timestamp("in_time").notNull(),
+  outTime: timestamp("out_time"),
+  realizedMinutes: integer("realized_minutes").notNull().default(0),
+  inLogId: uuid("in_log_id"),
+  outLogId: uuid("out_log_id"),
+  /** open | closed | expired */
+  status: text("status").notNull().default("open"),
+  /** Log distribusi FIFO JSON: [{leaveRequestId, minutes}] */
+  allocations: text("allocations"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+/** Saldo awal migrasi per karyawan per tahun (cuti terpakai, hutang jam/hari). */
+export const leaveOpeningBalances = pgTable("leave_opening_balances", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  employeeId: uuid("employee_id")
+    .notNull()
+    .references(() => employees.id),
+  year: integer("year").notNull(),
+  cutiUsedDays: integer("cuti_used_days").notNull().default(0),
+  hutangJamMenit: integer("hutang_jam_menit").notNull().default(0),
+  hutangHari: integer("hutang_hari").notNull().default(0),
+  note: text("note"),
+  recordedBy: text("recorded_by"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
 export const workTariffs = pgTable("work_tariffs", {

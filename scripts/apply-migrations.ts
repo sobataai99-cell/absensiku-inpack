@@ -22,6 +22,9 @@ const EXPECTED_TABLES = [
   "holidays",
   "settings",
   "absensi_audit_logs",
+  "leave_types",
+  "ganti_jam_sessions",
+  "leave_opening_balances",
 ];
 
 function splitStatements(sql: string): string[] {
@@ -104,6 +107,19 @@ async function main() {
       "borrow_decided_at",
     ],
     work_reports: ["tariff_code", "tariff_name", "fee_snapshot", "unit_snapshot", "original_qty"],
+    employees: ["tanggal_masuk"],
+    leave_requests: [
+      "leave_type_id",
+      "type_name",
+      "category",
+      "target_minutes",
+      "realized_minutes",
+      "proof_status",
+      "is_late_submission",
+      "late_points",
+      "obligation_status",
+      "is_void",
+    ],
   };
   for (const [table, columns] of Object.entries(EXPECTED_COLUMNS)) {
     const colRows = (await sql.query(
@@ -116,6 +132,11 @@ async function main() {
     if (absentCols.length > 0) {
       throw new Error(`VERIFIKASI GAGAL — kolom ${table} belum ada: ${absentCols.join(", ")}`);
     }
+  }
+  const ltRows = (await sql.query(`SELECT count(*)::int AS c FROM leave_types`)) as { c: number }[];
+  console.log(`Jenis perizinan ter-seed: ${ltRows[0]?.c ?? 0} (target 11)`);
+  if ((ltRows[0]?.c ?? 0) < 11) {
+    throw new Error("VERIFIKASI GAGAL — seed 11 jenis perizinan belum lengkap");
   }
   console.log("Migrasi OK: semua tabel + kolom AbsensiKu ada di database.");
 }
